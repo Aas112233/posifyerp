@@ -1,0 +1,207 @@
+"use client";
+
+// Reactive collections for every form in the app. Seeded from the mock data.
+// When the backend lands, each store's add() becomes create API + refetch.
+
+import { createCollection } from "@/lib/data/store";
+import {
+  products,
+  customers,
+  suppliers,
+  expenses,
+  categories,
+  brands,
+  units,
+  stockItems,
+  stockMovements,
+  purchaseOrders,
+  supplierBills,
+  registers,
+  sales,
+  staff,
+  roles,
+  leaveRequests,
+  attendance,
+} from "@/lib/data/mock";
+import type {
+  OptionTemplateRow,
+  JournalEntryRow,
+  AccountRow,
+  CashAccountRow,
+  OwnerLoanRow,
+  FixedAssetRow,
+  BankLineRow,
+  PeriodRow,
+  CustomerGroupRow,
+  SegmentRow,
+  FollowUpRow,
+  GiftCardRow,
+  CampaignRow,
+  TemplateRow,
+  CouponRow,
+  PromotionRow,
+  JobOpeningRow,
+  ClaimRow,
+  PayRunRow,
+  SupplierPaymentRow,
+  Sale,
+  CustomerReceiptRow,
+} from "@/types";
+
+// ---- Catalog ----
+export const productsStore = createCollection(products);
+export const categoriesStore = createCollection(categories);
+export const brandsStore = createCollection(brands);
+export const unitsStore = createCollection(units);
+
+export const optionTemplatesStore = createCollection<OptionTemplateRow>([
+  { id: "t-1", name: "Size", options: ["S", "M", "L", "XL"], products: 12 },
+  { id: "t-2", name: "Color", options: ["Black", "White", "Blue"], products: 8 },
+  { id: "t-3", name: "Storage", options: ["64GB", "128GB", "256GB"], products: 4 },
+]);
+
+// ---- People ----
+export const customersStore = createCollection(customers);
+export const suppliersStore = createCollection(suppliers);
+export const staffStore = createCollection(staff);
+export const rolesStore = createCollection(roles);
+export const customerGroupsStore = createCollection<CustomerGroupRow>(
+  Array.from(new Set(customers.map((c) => c.groupName))).map((g) => ({
+    id: `g-${g}`,
+    groupName: g,
+    count: customers.filter((c) => c.groupName === g).length,
+    limit: 5000,
+  }))
+);
+export const segmentsStore = createCollection<SegmentRow>([
+  { id: "s-1", name: "Frequent buyers", rule: "≥ 30 visits in last 90 days", count: 14 },
+  { id: "s-2", name: "High value", rule: "Total spent ≥ 10,000", count: 6 },
+  { id: "s-3", name: "Has due balance", rule: "Due > 0", count: 5 },
+  { id: "s-4", name: "Dormant", rule: "No visits in last 60 days", count: 3 },
+]);
+export const followUpsStore = createCollection<FollowUpRow>(
+  customers
+    .filter((c) => c.due > 0)
+    .map((c) => ({ id: `fu-${c.id}`, name: c.name, note: "Call to remind about payment", due: new Date(Date.now() + 3 * 86400_000).toISOString().slice(0, 10), status: "pending" }))
+);
+
+// ---- Sales ----
+export const salesStore = createCollection(sales);
+export const quotationsStore = createCollection<Sale>(sales.slice(0, 8));
+export const returnsStore = createCollection<Sale>(sales.filter((s) => s.status === "returned" || s.status === "part_returned" || s.status === "completed").slice(0, 10));
+export const registersStore = createCollection(registers);
+
+// ---- Inventory ----
+export const stockStore = createCollection(stockItems);
+export const adjustmentsStore = createCollection(stockMovements.filter((m) => m.type === "adjustment"));
+export const transfersStore = createCollection(stockMovements.filter((m) => m.type === "transfer_in" || m.type === "transfer_out"));
+export const countsStore = createCollection(stockItems.slice(0, 8));
+export const openingStore = createCollection(stockItems);
+
+// ---- Purchases ----
+export const purchaseOrdersStore = createCollection(purchaseOrders);
+export const goodsReceiptsStore = createCollection(purchaseOrders.filter((p) => p.status === "received" || p.status === "partially_received"));
+export const supplierBillsStore = createCollection(supplierBills);
+export const supplierPaymentsStore = createCollection<SupplierPaymentRow>(
+  supplierBills
+    .filter((b) => b.paid > 0)
+    .map((b) => ({ id: `sp-${b.id}`, billNo: b.billNo, supplierName: b.supplierName, amount: b.paid, method: "Bank transfer", paidAt: b.at }))
+);
+export const purchaseReturnsStore = createCollection(purchaseOrders.slice(0, 6));
+
+// ---- Accounting ----
+export const expensesStore = createCollection(expenses);
+export const journalEntriesStore = createCollection<JournalEntryRow>([
+  { id: "j-1", date: "Dec 8", entry: "Daily sales posting", debit: "1000 · Cash drawer", credit: "4000 · Sales revenue", amount: 918.36, status: "recorded" },
+  { id: "j-2", date: "Dec 8", entry: "Cost of goods sold", debit: "5000 · Cost of sales", credit: "1200 · Inventory", amount: 2458.69, status: "recorded" },
+  { id: "j-3", date: "Dec 7", entry: "Utility payment", debit: "6100 · Utilities", credit: "1001 · Bank account", amount: 180.4, status: "recorded" },
+  { id: "j-4", date: "Dec 7", entry: "Supplier bill received", debit: "2100 · Accounts payable", credit: "1200 · Inventory", amount: 600000, status: "pending" },
+]);
+export const accountsStore = createCollection<AccountRow>([
+  { id: "a-1", code: "1000", name: "Cash drawer", type: "Asset", balance: 135308.66 },
+  { id: "a-2", code: "1001", name: "Bank account", type: "Asset", balance: -48412.71 },
+  { id: "a-3", code: "1200", name: "Inventory", type: "Asset", balance: 88450.2 },
+  { id: "a-4", code: "2100", name: "Accounts payable", type: "Liability", balance: 614900 },
+  { id: "a-5", code: "4000", name: "Sales revenue", type: "Income", balance: 3705.51 },
+  { id: "a-6", code: "5000", name: "Cost of sales", type: "Expense", balance: 2458.69 },
+  { id: "a-7", code: "6100", name: "Utilities", type: "Expense", balance: 180.4 },
+]);
+export const cashAccountsStore = createCollection<CashAccountRow>([
+  { id: "cb-1", account: "Main cash drawer", kind: "Cash", balance: 135308.66 },
+  { id: "cb-2", account: "Commercial Bank", kind: "Bank", balance: -48412.71 },
+  { id: "cb-3", account: "Mobile wallet", kind: "Wallet", balance: 3250.4 },
+  { id: "cb-4", account: "In transit to bank", kind: "Transit", balance: -100 },
+]);
+export const ownerLoansStore = createCollection<OwnerLoanRow>([
+  { id: "ol-1", date: "2026-01-15", kind: "Owner put money in", amount: 50000, note: "Initial capital" },
+  { id: "ol-2", date: "2026-06-02", kind: "Owner took money out", amount: 12000, note: "Quarterly drawing" },
+  { id: "ol-3", date: "2026-09-20", kind: "Owner loan", amount: 8000, note: "Repayable on demand" },
+]);
+export const fixedAssetsStore = createCollection<FixedAssetRow>([
+  { id: "fa-1", name: "Delivery van", category: "Vehicles", purchaseDate: "2025-03-10", cost: 32000, depreciation: "20% / year", value: 25600 },
+  { id: "fa-2", name: "POS terminals ×3", category: "Equipment", purchaseDate: "2025-05-01", cost: 4500, depreciation: "25% / year", value: 3375 },
+  { id: "fa-3", name: "Shop shelving", category: "Fixtures", purchaseDate: "2025-01-20", cost: 6200, depreciation: "15% / year", value: 5270 },
+]);
+export const bankLinesStore = createCollection<BankLineRow>([
+  { id: "bk-1", date: "Dec 6", description: "Deposit #4471", bank: 8430.5, book: 8430.5, status: "approved" },
+  { id: "bk-2", date: "Dec 5", description: "Card settlement", bank: 12480.25, book: 12480.25, status: "approved" },
+  { id: "bk-3", date: "Dec 4", description: "Bank charge", bank: -25, book: 0, status: "pending" },
+]);
+export const customerReceiptsStore = createCollection<CustomerReceiptRow>([
+  { id: "r-1", ref: "RCP-0031", date: "Dec 8", customer: "Amara Alemu", method: "Cash", amount: 200, status: "paid" },
+  { id: "r-2", ref: "RCP-0030", date: "Dec 7", customer: "Bekele Haile", method: "Bank transfer", amount: 6354, status: "paid" },
+  { id: "r-3", ref: "RCP-0029", date: "Dec 6", customer: "Chaltu Kebede", method: "Mobile Money", amount: 480.5, status: "paid" },
+  { id: "r-4", ref: "RCP-0028", date: "Dec 6", customer: "Desta Gebre", method: "Cash", amount: 1200, status: "pending" },
+]);
+export const periodsStore = createCollection<PeriodRow>([
+  { id: "p-1", period: "December 2026", from: "2026-12-01", to: "2026-12-31", status: "pending" },
+  { id: "p-2", period: "November 2026", from: "2026-11-01", to: "2026-11-30", status: "open" },
+  { id: "p-3", period: "October 2026", from: "2026-10-01", to: "2026-10-31", status: "approved" },
+  { id: "p-4", period: "September 2026", from: "2026-09-01", to: "2026-09-30", status: "approved" },
+]);
+
+// ---- HR ----
+export const leaveStore = createCollection(leaveRequests);
+export const attendanceStore = createCollection(attendance);
+export const claimsStore = createCollection<ClaimRow>([
+  { id: "cl-1", who: "Demo Cashier", title: "Delivery fuel reimbursement", amount: 45, date: "Dec 7", status: "pending" },
+  { id: "cl-2", who: "Demo Manager", title: "Office supplies", amount: 86.4, date: "Dec 5", status: "approved" },
+  { id: "cl-3", who: "Sara Tesfaye", title: "Customer lunch", amount: 120, date: "Dec 2", status: "declined" },
+]);
+export const jobOpeningsStore = createCollection<JobOpeningRow>([
+  { id: "jo-1", title: "Cashier (weekend)", branch: "Mall", applicants: 6, status: "open" },
+  { id: "jo-2", title: "Stock Keeper", branch: "Main Branch", applicants: 3, status: "open" },
+  { id: "jo-3", title: "Store Manager", branch: "Main Branch", applicants: 11, status: "closed" },
+]);
+export const payRunsStore = createCollection<PayRunRow>([
+  { id: "pr-1", period: "December 2026", from: "2026-11-26", to: "2026-12-25", state: "draft", total: 490, staffCount: 4 },
+]);
+
+// ---- Marketing ----
+export const campaignsStore = createCollection<CampaignRow>([
+  { id: "c-1", name: "December sale blast", channel: "SMS", audience: "All customers", sent: 240, opened: 158, status: "sent" },
+  { id: "c-2", name: "New year greeting", channel: "WhatsApp", audience: "VIP", sent: 40, opened: 36, status: "draft" },
+  { id: "c-3", name: "Loyalty points reminder", channel: "Email", audience: "Regular", sent: 120, opened: 64, status: "sent" },
+]);
+export const messageTemplatesStore = createCollection<TemplateRow>([
+  { id: "tp-1", name: "Order receipt", channel: "SMS", body: "Thanks {{name}}! Your order {{ref}} totaled {{amount}}." },
+  { id: "tp-2", name: "Payment reminder", channel: "WhatsApp", body: "Hi {{name}}, a friendly reminder about {{amount}} due." },
+  { id: "tp-3", name: "Promotion blast", channel: "SMS", body: "{{name}}, enjoy {{percent}}% off this weekend!" },
+]);
+export const couponsStore = createCollection<CouponRow>([
+  { id: "cp-1", code: "WELCOME10", type: "Percent", value: "10%", used: 32, limit: 100, status: "active" },
+  { id: "cp-2", code: "FREESHIP", type: "Fixed", value: "5.00", used: 12, limit: 50, status: "active" },
+  { id: "cp-3", code: "HOLIDAY25", type: "Percent", value: "25%", used: 50, limit: 50, status: "inactive" },
+]);
+export const promotionsStore = createCollection<PromotionRow>([
+  { id: "pr-1", name: "Happy hour −15%", kind: "Time-based discount", when: "Daily 14:00–16:00", status: "active" },
+  { id: "pr-2", name: "Buy 2 get 1 free", kind: "Bundle deal", when: "Bakery items", status: "active" },
+  { id: "pr-3", name: "Weekend −10%", kind: "Category discount", when: "Beverages", status: "inactive" },
+]);
+
+// ---- Gift cards ----
+export const giftCardsStore = createCollection<GiftCardRow>([
+  { id: "gc-1", code: "GC-8842-1001", balance: 50, issuedTo: "Walk-in Customer", status: "active" },
+  { id: "gc-2", code: "GC-8842-1002", balance: 12.5, issuedTo: "Rahel Gebre", status: "active" },
+  { id: "gc-3", code: "GC-8842-1003", balance: 0, issuedTo: "Amara Alemu", status: "inactive" },
+]);

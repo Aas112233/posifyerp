@@ -1,0 +1,410 @@
+import type {
+  Branch,
+  StaffMember,
+  Role,
+  Category,
+  Brand,
+  Unit,
+  Product,
+  StockItem,
+  StockMovement,
+  Customer,
+  Supplier,
+  Sale,
+  PurchaseOrder,
+  SupplierBill,
+  Register,
+  NotificationItem,
+  Expense,
+  AttendanceEntry,
+  LeaveRequest,
+  DashboardKpi,
+  SalesPoint,
+  BranchPerformance,
+  CategorySlice,
+  BusyHour,
+  TopProduct,
+  Transaction,
+  LowStockRow,
+  BillRow,
+  FinancialSummary,
+} from "@/types";
+
+// ---------------------------------------------------------------------------
+// Mock data source. When the backend lands, replace these exports with API
+// calls in `src/lib/api/*` — every component consumes this layer only.
+// ---------------------------------------------------------------------------
+
+export const branches: Branch[] = [
+  { id: "br-1", name: "Main Branch", city: "Addis Ababa", isDefault: true },
+  { id: "br-2", name: "Mall", city: "Addis Ababa" },
+];
+
+export const staff: StaffMember[] = [
+  { id: "st-1", name: "Demo Owner", email: "owner@example.com", role: "Owner", branchId: "br-1", status: "active", createdAt: "2025-01-12" },
+  { id: "st-2", name: "Demo Manager", email: "manager@example.com", role: "Store Manager", branchId: "br-1", status: "active", createdAt: "2025-02-03" },
+  { id: "st-3", name: "Demo Cashier", email: "cashier@example.com", role: "Cashier", branchId: "br-1", status: "active", createdAt: "2025-03-21" },
+  { id: "st-4", name: "Sara Tesfaye", email: "sara@yourstore.com", role: "Administrator", branchId: "br-2", status: "active", createdAt: "2025-05-14" },
+  { id: "st-5", name: "Yonas Bekele", email: "yonas@yourstore.com", role: "Stock Keeper", branchId: "br-2", status: "invited", createdAt: "2026-11-18" },
+];
+
+export const roles: Role[] = [
+  { id: "ro-1", name: "Owner", description: "Full access to every module and setting.", staffCount: 1, permissions: ["*"] },
+  { id: "ro-2", name: "Administrator", description: "Runs the store day to day, manages staff and approvals.", staffCount: 1, permissions: ["dashboard.view", "pos.access", "sales.*", "products.*", "inventory.*", "purchasing.*", "staff.view", "settings.pos"] },
+  { id: "ro-3", name: "Store Manager", description: "Approves drawer counts, adjustments and stock requests.", staffCount: 1, permissions: ["dashboard.view", "pos.access", "sales.view", "inventory.approve", "purchasing.view", "reports.sales"] },
+  { id: "ro-4", name: "Cashier", description: "Sells at the till, sees only their own shift and sales.", staffCount: 1, permissions: ["pos.access", "sales.view_own", "dashboard.till"] },
+  { id: "ro-5", name: "Stock Keeper", description: "Receives goods, moves stock, counts shelves.", staffCount: 1, permissions: ["inventory.view", "inventory.adjust", "purchasing.view"] },
+];
+
+export const categories: Category[] = [
+  { id: "ca-1", name: "Household", parentId: null, productCount: 24 },
+  { id: "ca-2", name: "Fish and Meat", parentId: null, productCount: 12 },
+  { id: "ca-3", name: "Beverages", parentId: null, productCount: 48 },
+  { id: "ca-4", name: "Baby Skincare", parentId: null, productCount: 9 },
+  { id: "ca-5", name: "Groceries", parentId: null, productCount: 86 },
+  { id: "ca-6", name: "Bakery", parentId: null, productCount: 32 },
+];
+
+export const brands: Brand[] = [
+  { id: "b-1", name: "ARM & HAMMER", productCount: 14 },
+  { id: "b-2", name: "Alani Nu", productCount: 8 },
+  { id: "b-3", name: "7 Brew", productCount: 6 },
+  { id: "b-4", name: "Metro", productCount: 41 },
+  { id: "b-5", name: "Unbranded", productCount: 22 },
+];
+
+export const units: Unit[] = [
+  { id: "u-1", name: "Piece", abbreviation: "pc" },
+  { id: "u-2", name: "Kilogram", abbreviation: "kg" },
+  { id: "u-3", name: "Litre", abbreviation: "L" },
+  { id: "u-4", name: "Pack", abbreviation: "pk" },
+  { id: "u-5", name: "Tray", abbreviation: "tr" },
+];
+
+const productNames = [
+  "ARM & HAMMER Carpet Odor Eliminator, Extra Strength, 30 oz",
+  "Alani Nu Cotton Candy, 12 fl oz",
+  "Beef Stew Meat, Family Pack, 1.75 - 2.25 lb Tray",
+  "7 Brew Energy Ocean Breeze, Sugar Free, 12 fl oz",
+  "ARM & HAMMER Baking Soda, 8 oz Box",
+  "Kaju Katli Test",
+  "Whole Milk, 1 Gallon",
+  "Sourdough Bread, 24 oz Loaf",
+  "Chicken Breast, Boneless, 2.5 lb Pack",
+  "Sparkling Water Lemon Lime, 1 L",
+  "Dish Soap, Fresh Scent, 750 ml",
+  "Laundry Detergent, 2 kg",
+  "Baby Shampoo, Gentle, 400 ml",
+  "Basmati Rice, 5 kg Bag",
+  "Pasta Penne, 500 g",
+  "Tomato Paste, Canned 210 g",
+  "Greek Yogurt, 150 g Cup",
+  "Eggs, Large, 30 Tray",
+  "Cheddar Cheese, 250 g",
+  "Sunflower Oil, 1 L",
+  "Green Tea, 25 Bag Box",
+  "Arabica Coffee Beans, 500 g",
+  "Peanut Butter, Creamy 400 g",
+  "Honey Jar, 350 g",
+];
+
+export const products: Product[] = productNames.map((name, i) => {
+  const price = Math.round((3 + ((i * 37) % 260)) * 100) / 100;
+  const cost = Math.round((price * (55 + (i % 20))) / 100 * 100) / 100;
+  const stock = i === 5 ? 9.75 : i % 7 === 0 ? 0 : Math.max(0, Math.round(120 - i * 7 + (i % 5)));
+  const reorder = i % 3 === 0 ? 20 : 10;
+  const catName = i % 6 === 0 ? "Household" : i % 6 === 1 ? "Beverages" : i % 6 === 2 ? "Fish and Meat" : i % 6 === 3 ? "Beverages" : i % 6 === 4 ? "Baby Skincare" : "Household";
+  return {
+    id: `p-${i + 1}`,
+    sku: `SKU-${String(1001 + i)}`,
+    barcode: `62${String(300000000 + i * 137)}`,
+    name,
+    categoryId: categories.find((c) => c.name === catName)!.id,
+    categoryName: catName,
+    brandId: brands[i % brands.length].id,
+    brandName: brands[i % brands.length].name,
+    unitName: units[i % units.length].name,
+    price,
+    cost,
+    stock,
+    reorderPoint: reorder,
+    status: "active",
+  };
+});
+
+export const stockItems: StockItem[] = products.slice(0, 18).map((p, i) => {
+  const onHand = p.stock;
+  const status = onHand === 0 ? "out" : onHand <= p.reorderPoint ? "low" : "in_stock";
+  return {
+    id: p.id,
+    productId: p.id,
+    productName: p.name,
+    sku: p.sku,
+    branchId: branches[i % 2].id,
+    branchName: branches[i % 2].name,
+    onHand,
+    reserved: i % 5,
+    incoming: i % 4 === 0 ? 24 : 0,
+    reorderPoint: p.reorderPoint,
+    status,
+  };
+});
+
+const movementTypes = ["sale", "purchase", "adjustment", "transfer_in", "transfer_out", "return"] as const;
+export const stockMovements: StockMovement[] = Array.from({ length: 24 }, (_, i) => {
+  const p = products[i % products.length];
+  const t = movementTypes[i % movementTypes.length];
+  const qty = t === "sale" || t === "transfer_out" ? -(1 + (i % 9)) : 1 + (i % 12);
+  return {
+    id: `mv-${i + 1}`,
+    at: new Date(Date.now() - i * 3600_000 * 5).toISOString(),
+    type: t,
+    productName: p.name,
+    sku: p.sku,
+    quantity: qty,
+    branchName: branches[i % 2].name,
+    reference: `${t === "purchase" ? "GRN" : t === "sale" ? "RCP" : "ADJ"}-${2000 + i}`,
+    staffName: staff[i % staff.length].name,
+  };
+});
+
+const firstNames = ["Amara", "Bekele", "Chaltu", "Desta", "Eyob", "Fatuma", "Girma", "Hirut", "Ibrahim", "Jemila", "Kalkidan", "Lensa", "Mekonnen", "Nardos", "Omar", "Rahel", "Selam", "Tewodros", "Ubah", "Wesen"];
+export const customers: Customer[] = firstNames.map((first, i) => {
+  const last = ["Alemu", "Bekele", "Gebre", "Haile", "Kebede"][i % 5];
+  const due = i % 5 === 0 ? Math.round((i * 137) % 4200) : 0;
+  return {
+    id: `cu-${i + 1}`,
+    name: `${first} ${last}`,
+    phone: `+251 9${String(10000000 + i * 913721).slice(0, 8)}`,
+    email: i % 3 === 0 ? `${first.toLowerCase()}@example.com` : null,
+    groupName: ["Walk-in", "Regular", "Wholesale", "VIP"][i % 4],
+    due,
+    creditLimit: due > 0 ? 5000 : 0,
+    loyaltyPoints: (i * 53) % 900,
+    totalSpent: Math.round(120 + ((i * 731) % 18000)),
+    visits: 4 + ((i * 7) % 90),
+    createdAt: new Date(Date.now() - (i + 2) * 30 * 86400_000).toISOString().slice(0, 10),
+  };
+});
+
+export const suppliers: Supplier[] = [
+  { id: "su-1", name: "Nova Electronics Supply", phone: "+251 911 234 567", email: "sales@nova.example", balance: 614900, overdueBalance: 600000, productCount: 42 },
+  { id: "su-2", name: "Green Valley Foods", phone: "+251 922 345 678", email: "orders@greenvalley.example", balance: 9210, overdueBalance: 0, productCount: 54 },
+  { id: "su-3", name: "Metro Distribution", phone: "+251 933 456 789", email: "hello@metrodist.example", balance: 24700, overdueBalance: 11800, productCount: 122 },
+  { id: "su-4", name: "Sunrise Beverages", phone: "+251 944 567 890", email: "trade@sunrisebev.example", balance: 0, overdueBalance: 0, productCount: 31 },
+  { id: "su-5", name: "Highland Coffee Export", phone: "+251 955 678 901", email: "export@highland.example", balance: 5600, overdueBalance: 0, productCount: 18 },
+];
+
+const saleStatuses = ["completed", "completed", "completed", "due", "voided", "returned", "part_returned"] as const;
+const methods = ["Cash", "Card", "Mobile Money", "Bank transfer", "Store Credit"];
+
+export const sales: Sale[] = Array.from({ length: 30 }, (_, i) => {
+  const status = saleStatuses[i % saleStatuses.length];
+  const total = Math.round((45 + ((i * 911) % 3400)) * 100) / 100;
+  return {
+    id: `sa-${i + 1}`,
+    receiptNo: `SAL-${String(205 - i).padStart(6, "0")}`,
+    at: new Date(Date.now() - i * 2.2 * 3600_000).toISOString(),
+    customerName: i % 6 === 0 ? customers[i % customers.length].name : "Walk-in Customer",
+    staffName: i % 3 === 0 ? "Demo Cashier" : i % 3 === 1 ? "Demo Owner" : "Demo Manager",
+    branchName: i % 4 === 0 ? branches[1].name : branches[0].name,
+    channel: i % 2 === 0 ? "in-store" : "back-office",
+    items: 1 + (i % 11),
+    total: status === "voided" ? 0 : total,
+    method: methods[i % methods.length],
+    status,
+  };
+});
+
+export const purchaseOrders: PurchaseOrder[] = Array.from({ length: 12 }, (_, i) => {
+  const statuses = ["draft", "sent", "partially_received", "received"] as const;
+  const status = statuses[i % statuses.length];
+  const at = new Date(Date.now() - (i + 2) * 3 * 86400_000);
+  const expected = new Date(at.getTime() + (5 + (i % 6)) * 86400_000);
+  return {
+    id: `po-${i + 1}`,
+    orderNo: `PO-2026-${String(3110 - i)}`,
+    supplierName: suppliers[i % suppliers.length].name,
+    branchName: branches[i % 2].name,
+    at: at.toISOString().slice(0, 10),
+    expectedAt: expected.toISOString().slice(0, 10),
+    lines: 3 + (i % 9),
+    total: Math.round(900 + ((i * 1837) % 21000)),
+    status,
+  };
+});
+
+export const supplierBills: SupplierBill[] = Array.from({ length: 10 }, (_, i) => {
+  const total = Math.round(500 + ((i * 991) % 9800));
+  const statuses: SupplierBill["status"][] = ["open", "overdue", "part_paid", "paid", "overdue"];
+  const status = i === 0 ? "overdue" : statuses[i % statuses.length];
+  const paid = status === "paid" ? total : status === "part_paid" ? Math.round(total * 0.4) : 0;
+  return {
+    id: `sb-${i + 1}`,
+    billNo: `BILL-2026-${String(1180 - i)}`,
+    supplierName: i === 0 ? "Nova Electronics Supply" : suppliers[i % suppliers.length].name,
+    at: new Date(Date.now() - (i + 4) * 6 * 86400_000).toISOString().slice(0, 10),
+    dueAt: new Date(Date.now() + (i % 3 === 0 ? -13 : 4 - (i % 4)) * 86400_000).toISOString().slice(0, 10),
+    total: i === 0 ? 600000 : total,
+    paid: i === 0 ? 0 : paid,
+    status: i === 0 ? "overdue" : status,
+  };
+});
+
+export const registers: Register[] = [
+  { id: "rg-1", name: "Register 1", branchId: "br-1", branchName: "Main Branch", status: "open", openedBy: "Demo Cashier", openedAt: new Date(Date.now() - 4.5 * 3600_000).toISOString(), float: 200, cashSales: 8430.5, expectedCash: 8630.5 },
+  { id: "rg-2", name: "Register 2", branchId: "br-1", branchName: "Main Branch", status: "open", openedBy: "Demo Owner", openedAt: new Date(Date.now() - 2 * 3600_000).toISOString(), float: 150, cashSales: 3210, expectedCash: 3360 },
+  { id: "rg-3", name: "Register 1", branchId: "br-2", branchName: "Mall", status: "closed", openedBy: "Sara Tesfaye", openedAt: new Date(Date.now() - 9 * 3600_000).toISOString(), float: 200, cashSales: 12480.25, expectedCash: 12680.25 },
+];
+
+export const notifications: NotificationItem[] = [
+  { id: "n-1", title: "Drawer count needs approval", body: "Demo Cashier closed Register 1 at Main Branch with a $42.50 variance.", at: new Date(Date.now() - 25 * 60000).toISOString(), read: false, kind: "approval" },
+  { id: "n-2", title: "Low stock alert", body: "12 items are at or below their reorder point.", at: new Date(Date.now() - 2 * 3600_000).toISOString(), read: false, kind: "stock" },
+  { id: "n-3", title: "Purchase order overdue", body: "PO-2026-3106 from Nova Electronics Supply passed its expected date.", at: new Date(Date.now() - 5 * 3600_000).toISOString(), read: false, kind: "stock" },
+  { id: "n-4", title: "New team member invited", body: "Yonas Bekele was invited as Stock Keeper at Mall.", at: new Date(Date.now() - 26 * 3600_000).toISOString(), read: true, kind: "system" },
+  { id: "n-5", title: "Daily target reached", body: "Main Branch hit today's sales target at 13:40.", at: new Date(Date.now() - 30 * 3600_000).toISOString(), read: true, kind: "sale" },
+];
+
+export const expenses: Expense[] = Array.from({ length: 12 }, (_, i) => ({
+  id: `ex-${i + 1}`,
+  at: new Date(Date.now() - (i + 1) * 36 * 3600_000).toISOString().slice(0, 10),
+  categoryName: ["Rent", "Utilities", "Salaries", "Transport", "Supplies", "Marketing"][i % 6],
+  description: ["Monthly shop rent", "Electricity bill", "November payroll", "Delivery van fuel", "Packaging bags", "Social media ads"][i % 6],
+  amount: Math.round(150 + ((i * 831) % 5600)),
+  paidFrom: ["Main Cash Drawer", "Commercial Bank A/C", "Mobile Wallet"][i % 3],
+  staffName: staff[i % staff.length].name,
+  status: i % 5 === 0 ? "pending" : "recorded",
+}));
+
+export const attendance: AttendanceEntry[] = staff.map((s, i) => ({
+  id: `at-${i + 1}`,
+  staffName: s.name,
+  date: new Date().toISOString().slice(0, 10),
+  clockIn: i === 4 ? null : `0${8 + (i % 2)}:${String((i * 13) % 60).padStart(2, "0")}`,
+  clockOut: i === 4 ? null : `1${6 + (i % 2)}:0${i % 6}`,
+  status: i === 4 ? "absent" : i === 1 ? "late" : i === 3 ? "on_break" : "on_time",
+  workedHours: i === 4 ? 0 : 8 - (i % 2),
+}));
+
+export const leaveRequests: LeaveRequest[] = [
+  { id: "lv-1", staffName: "Demo Cashier", type: "Annual", from: "2026-12-20", to: "2026-12-28", days: 8, status: "pending", reason: "Family holiday" },
+  { id: "lv-2", staffName: "Sara Tesfaye", type: "Sick", from: "2026-12-10", to: "2026-12-11", days: 2, status: "pending", reason: "Doctor appointment" },
+  { id: "lv-3", staffName: "Demo Manager", type: "Annual", from: "2026-11-30", to: "2026-12-04", days: 5, status: "approved", reason: "Personal" },
+];
+
+// --------------------------- Dashboard data -------------------------------
+// Shape mirrors the real Posify dashboard (owner view, "Today" period).
+
+export const dashboardKpis: DashboardKpi = {
+  netSales: 918.36,
+  netSalesChange: 8.4,
+  orders: 8,
+  ordersChange: 33.3,
+  profit: 574.04,
+  profitChange: 12.1,
+  avgOrder: 114.8,
+  avgOrderChange: 8.6,
+  customers: 1,
+  customersChange: 0,
+  returns: 0,
+  returnsChange: 0,
+};
+
+export const salesOverviewToday: SalesPoint[] = [
+  { time: "12 AM", sales: 0, previous: 0 }, { time: "1 AM", sales: 16.07, previous: 0 },
+  { time: "2 AM", sales: 11.92, previous: 0 }, { time: "3 AM", sales: 31.27, previous: 0 },
+  { time: "4 AM", sales: 502.98, previous: 2.48 }, { time: "5 AM", sales: 14.58, previous: 9.63 },
+  { time: "6 AM", sales: 210.61, previous: 0 }, { time: "7 AM", sales: 131.55, previous: 44.41 },
+  { time: "8 AM", sales: 0, previous: 0 }, { time: "9 AM", sales: 0, previous: 0 },
+  { time: "10 AM", sales: 0, previous: 0 }, { time: "11 AM", sales: 0, previous: 0 },
+  { time: "12 PM", sales: 0, previous: 0 }, { time: "1 PM", sales: 0, previous: 0 },
+  { time: "2 PM", sales: 0, previous: 0 }, { time: "3 PM", sales: 0, previous: 0 },
+  { time: "4 PM", sales: 0, previous: 0 }, { time: "5 PM", sales: 0, previous: 0 },
+  { time: "6 PM", sales: 0, previous: 0 }, { time: "7 PM", sales: 0, previous: 0 },
+  { time: "8 PM", sales: 0, previous: 0 }, { time: "9 PM", sales: 0, previous: 0 },
+  { time: "10 PM", sales: 0, previous: 0 }, { time: "11 PM", sales: 0, previous: 0 },
+];
+
+export const salesOverviewWeek: SalesPoint[] = [
+  { time: "Tue", sales: 647.12, previous: 602.34 }, { time: "Wed", sales: 812.4, previous: 791.22 },
+  { time: "Thu", sales: 903.78, previous: 861.5 }, { time: "Fri", sales: 1240.9, previous: 1105.4 },
+  { time: "Sat", sales: 1580.25, previous: 1420.8 }, { time: "Sun", sales: 1120.6, previous: 1204.1 },
+  { time: "Mon", sales: 918.36, previous: 845.9 },
+];
+
+export const salesOverviewMonth: SalesPoint[] = [
+  { time: "1", sales: 2100, previous: 1950 }, { time: "5", sales: 2450, previous: 2300 },
+  { time: "10", sales: 2890, previous: 2740 }, { time: "15", sales: 3120, previous: 3010 },
+  { time: "20", sales: 2980, previous: 3110 }, { time: "25", sales: 3340, previous: 3180 },
+  { time: "30", sales: 3705.51, previous: 3420 },
+];
+
+export const branchPerformance: BranchPerformance[] = [
+  { id: "br-1", name: "Main Branch", netSales: 903.78, orders: 6, avgOrder: 150.63, target: 2000, trend: 239 },
+  { id: "br-2", name: "Mall", netSales: 14.58, orders: 2, avgOrder: 7.29, target: 1000, trend: null },
+];
+
+export const categoryMix: CategorySlice[] = [
+  { name: "Household", value: 546.61, color: "var(--color-chart-1)" },
+  { name: "No category", value: 200.0, color: "var(--color-chart-3)" },
+  { name: "Fish and Meat", value: 95.64, color: "var(--color-chart-4)" },
+  { name: "Beverages", value: 52.72, color: "var(--color-chart-2)" },
+  { name: "Baby Skincare", value: 7.97, color: "var(--color-chart-6)" },
+  { name: "Other (2)", value: 15.42, color: "var(--color-chart-5)" },
+];
+
+export const busyHours: BusyHour[] = [
+  { day: "Mon", hours: [1, 0, 1, 0, 3, 1, 2, 1, 0, 8, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Tue", hours: [0, 2, 1, 3, 1, 3, 2, 3, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Wed", hours: [2, 0, 3, 0, 1, 0, 1, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Thu", hours: [0, 1, 0, 4, 2, 8, 1, 0, 8, 2, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Fri", hours: [0, 2, 1, 4, 1, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Sat", hours: [1, 0, 1, 0, 2, 0, 1, 0, 1, 5, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
+  { day: "Sun", hours: [4, 1, 3, 1, 0, 1, 3, 0, 1, 0, 2, 0, 1, 2, 0, 3, 0, 1, 0, 1, 0, 1, 0, 0] },
+];
+
+export const topProducts: TopProduct[] = [
+  { id: "p-1", name: "ARM & HAMMER Carpet Odor Eliminator, Extra Strength, 30 oz", sku: "SKU-1001", qty: 11, revenue: 43.67 },
+  { id: "p-2", name: "Alani Nu Cotton Candy, 12 fl oz", sku: "SKU-1002", qty: 8, revenue: 21.44 },
+  { id: "p-3", name: "Beef Stew Meat, Family Pack, 1.75 - 2.25 lb Tray", sku: "SKU-1003", qty: 6, revenue: 95.64 },
+  { id: "p-4", name: "7 Brew Energy Ocean Breeze, Sugar Free, 12 fl oz", sku: "SKU-1004", qty: 6, revenue: 17.88 },
+  { id: "p-5", name: "ARM & HAMMER Baking Soda, 8 oz Box", sku: "SKU-1005", qty: 4, revenue: 502.94 },
+];
+
+export const recentTransactions: Transaction[] = [
+  { id: "t-1", time: "07:06 AM", kind: "sale", reference: "SAL-000205", customer: "Walk-in Customer", method: "Cash", amount: 17.27, status: "Paid", staffName: "Demo Cashier" },
+  { id: "t-2", time: "07:02 AM", kind: "sale", reference: "SAL-000204", customer: "Walk-in Customer", method: "Card", amount: 171.61, status: "Paid", staffName: "Demo Owner" },
+  { id: "t-3", time: "06:08 AM", kind: "sale", reference: "SAL-000203", customer: "Walk-in Customer", method: "Cash", amount: 200.0, status: "Paid", staffName: "Demo Owner" },
+  { id: "t-4", time: "05:43 AM", kind: "sale", reference: "SAL-000202", customer: "Walk-in Customer", method: "Bank transfer", amount: 10.61, status: "Paid", staffName: "Demo Cashier" },
+  { id: "t-5", time: "05:42 AM", kind: "sale", reference: "SAL-000201", customer: "Walk-in Customer", method: "Cash", amount: 3.97, status: "Paid", staffName: "Demo Cashier" },
+  { id: "t-6", time: "04:32 AM", kind: "sale", reference: "SAL-000200", customer: "Amara Alemu", method: "Card", amount: 502.94, status: "Paid", staffName: "Demo Owner" },
+];
+
+export const lowStockRows: LowStockRow[] = [
+  { id: "p-6", name: "Kaju Katli Test", sku: "SKU-1006", onHand: 9.75, reorderPoint: 20, incoming: 0, toOrder: 11, status: "low" },
+  { id: "p-1", name: "ARM & HAMMER Carpet Odor Eliminator, Extra Strength, 30 oz", sku: "SKU-1001", onHand: 0, reorderPoint: 20, incoming: 24, toOrder: 20, status: "out" },
+  { id: "p-8", name: "Sourdough Bread, 24 oz Loaf", sku: "SKU-1008", onHand: 8, reorderPoint: 10, incoming: 0, toOrder: 2, status: "low" },
+  { id: "p-15", name: "Pasta Penne, 500 g", sku: "SKU-1015", onHand: 5, reorderPoint: 20, incoming: 0, toOrder: 15, status: "low" },
+];
+
+export const billsDue: BillRow[] = [
+  { id: "sb-1", supplier: "Nova Electronics Supply", billNo: "BILL-2026-1180", dueAt: new Date(Date.now() - 13 * 86400_000).toISOString().slice(0, 10), amount: 600000, status: "overdue" },
+  { id: "sb-3", supplier: "Metro Distribution", billNo: "BILL-2026-1178", dueAt: new Date(Date.now() + 4 * 86400_000).toISOString().slice(0, 10), amount: 6354, status: "due_soon" },
+];
+
+export const financialSummary: FinancialSummary = {
+  cashAndBank: 86795.95,
+  receivables: 18400,
+  payables: 614900,
+  totalSales: 3705.51,
+  expenses: 6.05,
+  netProfit: -537.22,
+  thisMonth: { sales: 3705.51, profit: -537.22 },
+  lastMonth: { sales: 32480.4, profit: 5210.75 },
+};
+
+export const cashPositions = {
+  cashOnHand: 135308.66,
+  bank: -48412.71,
+  inTransit: -100.0,
+};
