@@ -92,6 +92,20 @@ const BRANCH_HISTORY: Record<string, DailyRecord[]> = Object.fromEntries(
   Object.keys(BRANCH_PROFILE).map((id) => [id, buildBranchHistory(id)])
 );
 
+/**
+ * Daily records for a branch ("all" = both branches merged).
+ * Exported so the reporting warehouse can explode the same daily totals into
+ * ticket/line facts and stay numerically identical to the dashboard.
+ */
+export const HISTORY_ANCHOR_ISO = ANCHOR_ISO;
+export const HISTORY_DAYS_COUNT = HISTORY_DAYS;
+
+export function dailyHistory(branch: BranchKey): DailyRecord[] {
+  return historyFor(branch);
+}
+
+export type { DailyRecord };
+
 function historyFor(branch: BranchKey): DailyRecord[] {
   if (branch === "all") {
     return BRANCH_HISTORY["br-1"].map((day, index) => {

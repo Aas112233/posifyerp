@@ -227,3 +227,67 @@
     transition: none;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/*  Print: a report page should print as a report, not as an app       */
+/* ------------------------------------------------------------------ */
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    background: #fff;
+    color: #000;
+  }
+
+  header,
+  aside,
+  [data-sidebar="sidebar"],
+  [data-sidebar="inset"],
+  .no-print,
+  .print\:hidden {
+    display: none !important;
+  }
+
+  main {
+    padding: 0 !important;
+    max-width: none !important;
+  }
+
+  .print-head {
+    margin-bottom: 12px;
+  }
+
+  /* Panels print flat: no shadows, no hover elevation, no animation. */
+  .card-hover,
+  .card-hover:hover {
+    box-shadow: none !important;
+    border: 1px solid #d4d4d4 !important;
+  }
+
+  .animate-rise {
+    animation: none !important;
+  }
+
+  /* The scrolling table wrapper must not clip rows onto one page. */
+  .scroll-thin,
+  [class*="max-h-["] {
+    max-height: none !important;
+    overflow: visible !important;
+  }
+
+  table {
+    font-size: 11px;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr,
+  tfoot tr {
+    break-inside: avoid;
+  }
+}
