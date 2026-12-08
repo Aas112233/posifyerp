@@ -1,6 +1,7 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
+import Link from "next/link";
+import { buttonVariants } from "@/components/ui/button";
 import { PlusIcon } from "lucide-react";
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
 import { StatusBadge } from "@/components/shared/status-badge";
@@ -30,10 +31,10 @@ export default function Page() {
       columns={columns}
       rows={sales}
       action={
-        <Button render={<a href="/pos" />}>
+        <Link href="/pos" className={buttonVariants()}>
           <PlusIcon />
           New sale
-        </Button>
+        </Link>
       }
     />
   );

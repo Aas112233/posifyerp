@@ -3,10 +3,11 @@
 import * as React from "react";
 import Link from "next/link";
 import { ArrowLeftIcon, MailIcon } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { cn } from "@/lib/utils";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = React.useState("");
@@ -35,9 +36,9 @@ export default function ForgotPasswordPage() {
                   If an account exists for <span className="font-medium text-foreground">{email}</span>, a password
                   reset link is on its way.
                 </p>
-                <Button variant="outline" className="w-full" render={<Link href="/sign-in" />}>
+                <Link href="/sign-in" className={cn(buttonVariants({ variant: "outline" }), "w-full")}>
                   Back to sign in
-                </Button>
+                </Link>
               </div>
             ) : (
               <form

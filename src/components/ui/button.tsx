@@ -1,3 +1,4 @@
+import * as React from "react"
 import { Button as ButtonPrimitive } from "@base-ui/react/button"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "cn"
@@ -43,11 +44,33 @@ function Button({
   className,
   variant = "default",
   size = "default",
+  render,
+  nativeButton,
   ...props
 }: ButtonPrimitive.Props & VariantProps<typeof buttonVariants>) {
+  // Base UI assumes a native <button> and warns in dev whenever `render` swaps in
+  // a non-button element (e.g. `render={<Link href= />}`). Infer the flag from the
+  // render target so styled links stay valid — Base UI handles non-native links
+  // (Enter keeps native link activation) — while an explicit prop still wins.
+  // Unknown components are left native, because they may resolve to a <button>.
+  const renderType = React.isValidElement(render) ? render.type : undefined
+  const renderName =
+    typeof renderType === "function" || typeof renderType === "object"
+      ? ((renderType as { displayName?: string; name?: string })?.displayName ??
+        (renderType as { name?: string })?.name ??
+        "")
+      : ""
+  const rendersLink =
+    typeof renderType === "string"
+      ? renderType === "a"
+      : /^(Link|NextLink|Anchor|a)$/i.test(renderName)
+  const inferredNativeButton = renderType === undefined ? true : rendersLink ? false : true
+
   return (
     <ButtonPrimitive
       data-slot="button"
+      render={render}
+      nativeButton={nativeButton ?? inferredNativeButton}
       className={cn(buttonVariants({ variant, size, className }))}
       {...props}
     />

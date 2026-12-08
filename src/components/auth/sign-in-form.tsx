@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { EyeIcon, EyeOffIcon, MailIcon, UserRoundIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -16,6 +17,7 @@ const demoAccounts = [
 ];
 
 export function SignInForm() {
+  const router = useRouter();
   const [showPassword, setShowPassword] = React.useState(false);
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -47,7 +49,13 @@ export function SignInForm() {
               <CardDescription>Sign in</CardDescription>
             </CardHeader>
             <CardContent>
-              <form className="space-y-4" onSubmit={(e) => e.preventDefault()}>
+              <form
+                className="space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  router.push("/dashboard");
+                }}
+              >
                 <div className="grid gap-2">
                   <Label htmlFor="email">Email</Label>
                   <div className="relative">
@@ -89,7 +97,7 @@ export function SignInForm() {
                     </button>
                   </div>
                 </div>
-                <Button type="submit" className="w-full" size="lg" render={<Link href="/dashboard" />}>
+                <Button type="submit" className="w-full" size="lg">
                   Sign in
                 </Button>
               </form>
