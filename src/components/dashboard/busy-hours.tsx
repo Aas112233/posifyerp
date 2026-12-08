@@ -37,11 +37,6 @@ export function BusyHours({ snapshot }: { snapshot: DashboardSnapshot }) {
         icon={<ClockIcon className="size-3.5" aria-hidden />}
         title="Busiest hours"
         description="Order volume by weekday and hour · last 28 days"
-        badge={
-          <Badge variant="success" className="h-5 px-1.5 text-[10px]">
-            Live
-          </Badge>
-        }
         action={
           <span className="rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
             Peak {peak.day} · {peakLabel}
