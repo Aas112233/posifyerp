@@ -1,9 +1,24 @@
 "use client";
 
+// The detail table under a report.
+//
+// This is deliberately not `DataTablePage`: a report row is not an entity. It has
+// no id to edit, no name to delete, and its columns are produced by the report
+// engine at run time, so the container that serves the other 58 screens would need
+// a totals footer, a print mode, dynamic columns and a caller-supplied row key —
+// four new reasons for the most-used component in the app to break.
+//
+// What it *does* share are the primitives: the same `ui/table` markup, the same
+// `Pagination`, the same `Select`. A report should read like every other screen,
+// and only differ where a report genuinely differs — totals, a dense numeric scale,
+// and a bar behind a column.
+
 import * as React from "react";
-import { ArrowDownIcon, ArrowUpIcon, ChevronsLeftIcon } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
+import { Pagination } from "@/components/shared/pagination";
 import { Panel, PanelBody, PanelHeader } from "@/components/shared/panel";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCaption, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatValue } from "@/components/reports/format-value";
 import type { ReportColumn, ReportRow } from "@/lib/reports/types";
 import { cn } from "@/lib/utils";
@@ -26,7 +41,8 @@ export function ReportTable({
   note?: string;
 }) {
   const [sort, setSort] = React.useState<Sort>(null);
-  const [page, setPage] = React.useState(0);
+  // 1-based, like every other pager in the app, so Pagination can be reused as is.
+  const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(25);
 
   const sorted = React.useMemo(() => {
@@ -41,8 +57,8 @@ export function ReportTable({
   // Page is clamped rather than reset in an effect: a shorter result set can
   // never leave the user staring at an empty page.
   const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
-  const current = Math.min(page, pageCount - 1);
-  const visible = sorted.slice(current * pageSize, current * pageSize + pageSize);
+  const current = Math.min(page, pageCount);
+  const visible = sorted.slice((current - 1) * pageSize, current * pageSize);
 
   const barMax = React.useMemo(() => {
     if (!progressBar) return 0;
@@ -50,7 +66,7 @@ export function ReportTable({
   }, [sorted, progressBar]);
 
   const toggleSort = (key: string) => {
-    setPage(0);
+    setPage(1);
     setSort((previous) => {
       if (!previous || previous.key !== key) return { key, dir: key === "__dimension" ? "asc" : "desc" };
       if (previous.dir === "desc") return { key, dir: "asc" };
@@ -69,23 +85,29 @@ export function ReportTable({
         }
         action={
           rows.length > 0 ? (
-            <label className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
-              Rows
-              <select
-                value={pageSize}
-                onChange={(event) => {
-                  setPage(0);
-                  setPageSize(Number(event.target.value));
+            <div className="flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+              <span id="report-rows-label">Rows</span>
+              <Select
+                items={PAGE_SIZES.map((size) => ({ value: String(size), label: String(size) }))}
+                value={String(pageSize)}
+                onValueChange={(next) => {
+                  if (!next) return;
+                  setPage(1);
+                  setPageSize(Number(next));
                 }}
-                className="h-7 rounded-md border border-input bg-card px-1.5 text-[11.5px] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
               >
-                {PAGE_SIZES.map((size) => (
-                  <option key={size} value={size}>
-                    {size}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <SelectTrigger aria-labelledby="report-rows-label" className="h-7 w-auto min-w-14 gap-1 rounded-md bg-card px-1.5 text-[11.5px] font-normal">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {PAGE_SIZES.map((size) => (
+                    <SelectItem key={size} value={String(size)}>
+                      {size}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           ) : null
         }
       />
@@ -101,20 +123,20 @@ export function ReportTable({
         ) : (
           <>
             <div className="max-h-[520px] overflow-auto rounded-lg border border-border/70 scroll-thin">
-              <table className="w-full border-collapse text-[12.5px]">
-                <caption className="sr-only">Report detail with one row per group</caption>
-                <thead className="sticky top-0 z-1 bg-muted/70 backdrop-blur">
-                  <tr>
+              <Table className="text-[12.5px]">
+                <TableCaption className="sr-only">Report detail with one row per group</TableCaption>
+                <TableHeader className="z-1 bg-muted/70 backdrop-blur [&_th]:sticky [&_th]:top-0">
+                  <TableRow className="border-b-0">
                     {columns.map((column) => {
                       const active = sort?.key === column.key;
                       return (
-                        <th
+                        <TableHead
                           key={column.key}
                           scope="col"
                           aria-sort={active ? (sort?.dir === "asc" ? "ascending" : "descending") : "none"}
                           className={cn(
                             "border-b border-border/70 px-3 py-2 text-[10.5px] font-semibold tracking-wide uppercase",
-                            column.align === "right" ? "text-right" : "text-left"
+                            column.align === "right" ? "text-right" : "text-left",
                           )}
                         >
                           <button
@@ -123,7 +145,7 @@ export function ReportTable({
                             className={cn(
                               "inline-flex items-center gap-1 rounded px-0.5 py-0.5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
                               column.align === "right" && "flex-row-reverse",
-                              active ? "text-foreground" : "text-muted-foreground"
+                              active ? "text-foreground" : "text-muted-foreground",
                             )}
                           >
                             {column.label}
@@ -135,25 +157,25 @@ export function ReportTable({
                               )
                             ) : null}
                           </button>
-                        </th>
+                        </TableHead>
                       );
                     })}
-                  </tr>
-                </thead>
-                <tbody>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
                   {visible.map((row) => (
-                    <tr key={row.id} className="border-b border-border/50 last:border-b-0 hover:bg-muted/40">
+                    <TableRow key={row.id} className="border-b border-border/50 last:border-b-0">
                       {columns.map((column) => {
                         const value = column.isDimension ? row.dimension : (row.values[column.key] ?? 0);
                         const showBar =
                           !column.isDimension && progressBar === column.key && barMax > 0 && Number(value) > 0;
                         return (
-                          <td
+                          <TableCell
                             key={column.key}
                             className={cn(
                               "px-3 py-2 align-top",
                               column.align === "right" ? "text-right tnum tabular-nums" : "text-left",
-                              column.isDimension && "font-medium"
+                              column.isDimension && "font-medium",
                             )}
                           >
                             {column.isDimension ? (
@@ -172,20 +194,20 @@ export function ReportTable({
                                 ) : null}
                               </div>
                             )}
-                          </td>
+                          </TableCell>
                         );
                       })}
-                    </tr>
+                    </TableRow>
                   ))}
-                </tbody>
-                <tfoot>
-                  <tr className="border-t-2 border-border bg-muted/40">
+                </TableBody>
+                <TableFooter>
+                  <TableRow className="border-t-2 border-border bg-muted/40">
                     {columns.map((column, index) => (
-                      <td
+                      <TableCell
                         key={column.key}
                         className={cn(
                           "px-3 py-2 text-[12px] font-semibold",
-                          column.align === "right" ? "text-right tnum tabular-nums" : "text-left"
+                          column.align === "right" ? "text-right tnum tabular-nums" : "text-left",
                         )}
                       >
                         {index === 0
@@ -193,47 +215,20 @@ export function ReportTable({
                           : column.format === "text"
                             ? ""
                             : formatValue(totals[column.key] ?? 0, column.format, column.decimals)}
-                      </td>
+                      </TableCell>
                     ))}
-                  </tr>
-                </tfoot>
-              </table>
+                  </TableRow>
+                </TableFooter>
+              </Table>
             </div>
 
             <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <p className="text-[11.5px] text-muted-foreground">
-                {current * pageSize + 1}–{Math.min(sorted.length, (current + 1) * pageSize)} of{" "}
+                {(current - 1) * pageSize + 1}–{Math.min(sorted.length, current * pageSize)} of{" "}
                 {sorted.length.toLocaleString("en-US")}
                 {note ? ` · ${note}` : ""}
               </p>
-              {pageCount > 1 ? (
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7"
-                    disabled={current === 0}
-                    onClick={() => setPage(current - 1)}
-                  >
-                    <ChevronsLeftIcon className="size-3.5" aria-hidden />
-                    Previous
-                  </Button>
-                  <span className="text-[11.5px] text-muted-foreground tnum">
-                    {current + 1} / {pageCount}
-                  </span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7"
-                    disabled={current >= pageCount - 1}
-                    onClick={() => setPage(current + 1)}
-                  >
-                    Next
-                  </Button>
-                </div>
-              ) : null}
+              {pageCount > 1 ? <Pagination page={current} pageCount={pageCount} onPageChange={setPage} /> : null}
             </div>
           </>
         )}

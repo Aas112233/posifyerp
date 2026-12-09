@@ -13,6 +13,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { DeltaBadge, SegmentedControl } from "@/components/shared/chart-kit";
 import { Panel, PanelBody, PanelHeader } from "@/components/shared/panel";
+import { FilterSelect } from "@/components/shared/filter-select";
+import { DatePicker } from "@/components/shared/date-picker";
+import { PageHeader } from "@/components/layout/page-header";
 import { ReportChart } from "@/components/reports/report-chart";
 import { ReportTable } from "@/components/reports/report-table";
 import { formatValue } from "@/components/reports/format-value";
@@ -38,36 +41,6 @@ function SkeletonRows({ rows = 6 }: { rows?: number }) {
         <div key={index} className="h-9 animate-pulse rounded-lg bg-muted/70" />
       ))}
     </div>
-  );
-}
-
-function FilterSelect({
-  label,
-  value,
-  options,
-  onChange,
-}: {
-  label: string;
-  value: string;
-  options: { value: string; label: string }[];
-  onChange: (value: string) => void;
-}) {
-  return (
-    <label className="flex min-w-0 flex-col gap-1 text-[11px] font-medium text-muted-foreground">
-      {label}
-      <select
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-        className="h-8 min-w-[132px] rounded-lg border border-input bg-card px-2 text-[12.5px] text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
-      >
-        <option value="">All</option>
-        {options.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
-      </select>
-    </label>
   );
 }
 
@@ -177,30 +150,32 @@ export function ReportView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="print-head flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <Link
-            href="/reports"
-            className="inline-flex items-center gap-1 rounded-md text-[12px] font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
-          >
-            <ArrowLeftIcon className="size-3.5" aria-hidden />
-            Reports
-          </Link>
-          <h1 className="mt-1 text-[19px] leading-tight font-semibold tracking-tight">{definition.title}</h1>
-          <p className="mt-0.5 max-w-2xl text-[12.5px] text-muted-foreground">{definition.purpose}</p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Downloads must be plain anchors: <Link> would run the handler on prefetch. */}
-          <Button variant="outline" size="sm" className="h-8" render={<a href={csvUrl} download />}>
-            <DownloadIcon className="size-3.5" aria-hidden />
-            Export CSV
-          </Button>
-          <Button variant="outline" size="sm" className="h-8" onClick={() => window.print()}>
-            <PrinterIcon className="size-3.5" aria-hidden />
-            Print
-          </Button>
-        </div>
+      <div className="print-head flex flex-col gap-1">
+        <Link
+          href="/reports"
+          className="inline-flex w-fit items-center gap-1 rounded-md text-[12px] font-medium text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+        >
+          <ArrowLeftIcon className="size-3.5" aria-hidden />
+          Reports
+        </Link>
+        <PageHeader
+          className="pb-0"
+          title={definition.title}
+          description={definition.purpose}
+          actions={
+            <>
+              {/* Downloads must be plain anchors: <Link> would run the handler on prefetch. */}
+              <Button variant="outline" size="sm" className="h-8" render={<a href={csvUrl} download />}>
+                <DownloadIcon className="size-3.5" aria-hidden />
+                Export CSV
+              </Button>
+              <Button variant="outline" size="sm" className="h-8" onClick={() => window.print()}>
+                <PrinterIcon className="size-3.5" aria-hidden />
+                Print
+              </Button>
+            </>
+          }
+        />
       </div>
 
       <Panel className="no-print">
@@ -219,22 +194,22 @@ export function ReportView() {
 
           {definition.dateField ? (
             <div className="flex items-end gap-2">
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-from">
                 From
-                <input
-                  type="date"
+                <DatePicker
+                  id="report-from"
                   value={from}
-                  onChange={(event) => updateParams({ from: event.target.value })}
-                  className="h-8 rounded-lg border border-input bg-card px-2 text-[12.5px] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                  onChange={(value) => updateParams({ from: value })}
+                  className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
                 />
               </label>
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-to">
                 To
-                <input
-                  type="date"
+                <DatePicker
+                  id="report-to"
                   value={to}
-                  onChange={(event) => updateParams({ to: event.target.value })}
-                  className="h-8 rounded-lg border border-input bg-card px-2 text-[12.5px] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                  onChange={(value) => updateParams({ to: value })}
+                  className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
                 />
               </label>
             </div>

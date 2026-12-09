@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChevronRightIcon, HistoryIcon, SearchIcon } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import { PageHeader } from "@/components/layout/page-header";
 import { Panel, PanelBody, PanelHeader } from "@/components/shared/panel";
 import { reportGroups, reports } from "@/lib/reports/catalog";
 import { cn } from "@/lib/utils";
@@ -87,16 +88,10 @@ export function ReportsHub({ dataFrom, dataTo }: { dataFrom: string; dataTo: str
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h1 className="text-[19px] leading-tight font-semibold tracking-tight">Reports</h1>
-          <p className="mt-0.5 text-[12.5px] text-muted-foreground">
-            {reports.length} reports · figures cover{" "}
-            <span className="tnum">
-              {dataFrom} → {dataTo}
-            </span>
-          </p>
-        </div>
+      <PageHeader
+        title="Reports"
+        description={`${reports.length} reports · figures cover ${dataFrom} → ${dataTo}`}
+        actions={
         <div className="relative w-full sm:w-72">
           <SearchIcon
             className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -110,7 +105,8 @@ export function ReportsHub({ dataFrom, dataTo }: { dataFrom: string; dataTo: str
             className="h-8 bg-muted/50 pl-8 text-[12.5px] ring-1 ring-transparent focus-visible:bg-card"
           />
         </div>
-      </div>
+        }
+      />
 
       <div role="group" aria-label="Filter reports by area" className="flex flex-wrap items-center gap-1.5">
         <button type="button" aria-pressed={!activeGroup} onClick={() => setGroup("")} className={chip(!activeGroup)}>
