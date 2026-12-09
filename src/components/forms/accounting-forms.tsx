@@ -1,6 +1,7 @@
 "use client";
 
 import { z } from "zod";
+import { toast } from "sonner";
 import { FormDialog } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import {
@@ -14,14 +15,12 @@ import {
   customerReceiptsStore,
 } from "@/lib/data/collections";
 import { defaultPaymentType, paymentTypeItems } from "@/lib/data/payment-types";
+import { PostingDateField, postingDayDefault } from "@/components/shared/posting-date";
+import { reviewPostingDay } from "@/lib/data/postings";
 import type { JournalEntryRow, AccountRow, CashAccountRow, OwnerLoanRow, FixedAssetRow, BankLineRow, PeriodRow } from "@/types";
 
 const accountItems = () => accountsStore.get().map((a) => ({ value: a.id, label: `${a.code} · ${a.name}` }));
 const cashItems = () => cashAccountsStore.get().map((a) => ({ value: a.id, label: a.account }));
-
-function today() {
-  return new Date().toISOString().slice(0, 10);
-}
 
 export function JournalEntryForm() {
   return (
@@ -30,19 +29,30 @@ export function JournalEntryForm() {
       title="New journal entry"
       description="A balanced debit and credit."
       submitLabel="Post entry"
-      schema={z.object({
-        entry: z.string().min(2, "Describe the entry"),
-        debitId: z.string().min(1, "Pick debit account"),
-        creditId: z.string().min(1, "Pick credit account"),
-        amount: z.coerce.number().positive("Amount required"),
-      }).refine((v) => v.debitId !== v.creditId, { message: "Accounts must differ", path: ["creditId"] })}
-      defaultValues={{}}
+      schema={z
+        .object({
+          date: z.string().min(1, "Pick the date this entry belongs to"),
+          entry: z.string().min(2, "Describe the entry"),
+          debitId: z.string().min(1, "Pick debit account"),
+          creditId: z.string().min(1, "Pick credit account"),
+          amount: z.coerce.number().positive("Amount required"),
+        })
+        .refine((v) => v.debitId !== v.creditId, { message: "Accounts must differ", path: ["creditId"] })}
+      defaultValues={{ date: postingDayDefault() }}
       onSubmit={(values) => {
+        // The month may be closed and the date may be beyond what this person may
+        // reach back to. Both are decided by the same rules the field quotes above,
+        // so nothing can post into a period the shop has already signed off.
+        const posting = reviewPostingDay({ day: values.date, module: "accounting" });
+        if (!posting.ok) {
+          toast.error(posting.error);
+          return;
+        }
         const debit = accountsStore.get().find((a) => a.id === values.debitId);
         const credit = accountsStore.get().find((a) => a.id === values.creditId);
         journalEntriesStore.add({
-          date: today(),
-          entry: values.entry,
+          date: values.date,
+          entry: posting.ok && posting.note ? `${values.entry} (${posting.note})` : values.entry,
           debit: `${debit?.code} · ${debit?.name}`,
           credit: `${credit?.code} · ${credit?.name}`,
           amount: values.amount,
@@ -52,6 +62,7 @@ export function JournalEntryForm() {
     >
       {({ control }) => (
         <>
+          <PostingDateField control={control} name="date" module="accounting" label="Posting date" />
           <TextInput control={control} name="entry" label="Description" required placeholder="e.g. Utility payment" />
           <div className="grid grid-cols-2 gap-4">
             <SelectInput control={control} name="debitId" label="Debit" required items={accountItems()} />
@@ -149,15 +160,23 @@ export function CustomerReceiptForm() {
       description="Money received against customer dues."
       submitLabel="Save receipt"
       schema={z.object({
+        date: z.string().min(1, "Pick the date the money was received"),
         customerName: z.string().min(2, "Pick a customer"),
         amount: z.coerce.number().positive("Amount required"),
         method: z.string().min(1, "Pick a method"),
       })}
-      defaultValues={{ method: defaultPaymentType({ usage: "sale" })?.value ?? "" }}
+      defaultValues={{ date: postingDayDefault(), method: defaultPaymentType({ usage: "sale" })?.value ?? "" }}
       onSubmit={(values) => {
+        // A receipt dated into a closed month would change a filed VAT period, so the
+        // day is checked before the row exists, not after.
+        const posting = reviewPostingDay({ day: values.date, module: "accounting" });
+        if (!posting.ok) {
+          toast.error(posting.error);
+          return;
+        }
         customerReceiptsStore.add({
           ref: `RCP-${String(32 + customerReceiptsStore.get().length).padStart(4, "0")}`,
-          date: today(),
+          date: values.date,
           customer: values.customerName,
           method: values.method,
           amount: values.amount,
@@ -167,6 +186,7 @@ export function CustomerReceiptForm() {
     >
       {({ control }) => (
         <>
+          <PostingDateField control={control} name="date" module="accounting" label="Received on" />
           <SelectInput
             control={control}
             name="customerName"
@@ -197,14 +217,26 @@ export function OwnerLoanForm() {
       description="Money the owner put in or took out."
       submitLabel="Save entry"
       schema={z.object({
+        date: z.string().min(1, "Pick the date the money moved"),
         kind: z.enum(["Owner put money in", "Owner took money out", "Owner loan"]),
         amount: z.coerce.number().positive("Amount required"),
         note: z.string().optional(),
       })}
-      defaultValues={{}}
+      defaultValues={{ date: postingDayDefault() }}
       onSubmit={(values) => {
+        const posting = reviewPostingDay({ day: values.date, module: "accounting" });
+        if (!posting.ok) {
+          toast.error(posting.error);
+          return;
+        }
+        // Beyond the back-date window the note stops being optional: it is the record
+        // of why an owner's money was booked into an earlier day.
+        if (posting.needsReason && !values.note?.trim()) {
+          toast.error("Say why this is being posted so far back.");
+          return;
+        }
         ownerLoansStore.add({
-          date: today(),
+          date: values.date,
           kind: values.kind,
           amount: values.amount,
           note: values.note ?? "",
@@ -213,6 +245,7 @@ export function OwnerLoanForm() {
     >
       {({ control }) => (
         <>
+          <PostingDateField control={control} name="date" module="accounting" label="Moved on" />
           <SelectInput
             control={control}
             name="kind"
