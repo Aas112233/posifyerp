@@ -186,6 +186,7 @@ export const navigation: NavGroup[] = [
         ],
       },
       { key: "giftCards", title: "Gift Cards", href: "/gift-cards", icon: Gift },
+      { key: "loyalty", title: "Loyalty", href: "/loyalty", icon: HandCoins },
     ],
   },
   {

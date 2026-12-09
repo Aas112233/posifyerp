@@ -283,6 +283,10 @@ export function PosScreen() {
   const change = Math.max(0, (Number(received) || 0) - totals.total);
   const customerRequired = till ? needsCustomer(till, totals.total) : false;
   const effectiveCustomer = customerName || till?.defaultCustomerName || "Walk-in Customer";
+  // The name is what goes on the paper; the id is who the points belong to. Two
+  // customers can share a name, and an unknown one stays a walk-in — which earns
+  // nothing, rather than quietly crediting a stranger.
+  const customerId = customers.find((c) => c.name === effectiveCustomer)?.id;
   const taxLabel = documentSettings().taxLabel;
 
   // One place decides whether money may be taken, so every CTA agrees on it.
@@ -320,6 +324,7 @@ export function PosScreen() {
         lines: cart,
         totals,
         customerName: effectiveCustomer,
+        customerId,
         cashierName,
         method: activeMethod?.name ?? "Cash",
       });
