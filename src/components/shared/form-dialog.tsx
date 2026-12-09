@@ -5,7 +5,7 @@
 // an API call — the swap point is the store in `src/lib/data/store.ts`).
 
 import * as React from "react";
-import { useForm, type Control, type DefaultValues, type FieldValues, type Resolver, type SubmitErrorHandler, type SubmitHandler, type UseFormRegister, type UseFormSetValue } from "react-hook-form";
+import { useForm, type Control, type DefaultValues, type FieldErrors, type FieldValues, type Resolver, type SubmitErrorHandler, type SubmitHandler, type UseFormRegister, type UseFormSetValue } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
 import { Button } from "@/components/ui/button";
@@ -70,7 +70,7 @@ type FormDialogProps<T extends FieldValues> = {
   hideTrigger?: boolean;
   /** Style of the built-in trigger button; outline for a secondary action. */
   triggerVariant?: "default" | "outline";
-  children: NoInfer<React.ReactNode | ((ctx: { control: Control<T>; register: UseFormRegister<T>; setValue: UseFormSetValue<T> }) => React.ReactNode)>;
+  children: NoInfer<React.ReactNode | ((ctx: { control: Control<T>; register: UseFormRegister<T>; setValue: UseFormSetValue<T>; /** Live validation errors: lets a line table surface its array-level message (e.g. a stock shortfall) where it belongs. */ errors: FieldErrors<T> }) => React.ReactNode)>;
 };
 
 export function FormDialog<T extends FieldValues>({
@@ -162,7 +162,7 @@ export function FormDialog<T extends FieldValues>({
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
         <form onSubmit={form.handleSubmit(handleSubmit, onInvalid)} className="grid gap-4">
-          {typeof children === "function" ? children({ control: form.control, register: form.register, setValue: form.setValue }) : children}
+          {typeof children === "function" ? children({ control: form.control, register: form.register, setValue: form.setValue, errors: form.formState.errors }) : children}
           <DialogFooter className="mt-1">
             <Button type="button" variant="outline" onClick={() => setIsOpen(false)}>
               Cancel

@@ -35,6 +35,7 @@ import {
   paymentTypesStore,
   productionOrdersStore,
   productsStore,
+  priceChannelsStore,
   purchaseInvoicesStore,
   purchaseOrdersStore,
   recipesStore,
@@ -48,6 +49,7 @@ import {
   supplierPaymentsStore,
   transfersStore,
   unitsStore,
+  vatTypesStore,
 } from "@/lib/data/collections";
 import { documentsStore } from "@/lib/data/printing";
 import { posTerminalsStore } from "@/lib/data/pos";
@@ -85,14 +87,52 @@ const EDGES = new Map<AnyCollection, Edge[]>([
     unitsStore,
     [{ child: productsStore, group: "products", byName: "unitName" }],
   ],
+  // A retired VAT type must not orphan products still sold or bought under it —
+  // the tax on the paper is decided by which master row the product points at.
+  [
+    vatTypesStore,
+    [
+      {
+        child: productsStore,
+        group: "products",
+        match: (child, parent) => {
+          const tax = (child as { tax?: { saleVatId?: string; purchaseVatId?: string } }).tax;
+          return tax?.saleVatId === parent.id || tax?.purchaseVatId === parent.id;
+        },
+      },
+    ],
+  ],
   [categoriesStore, [{ child: productsStore, group: "products", byId: "categoryId" }]],
+  // A price list that products carry prices for, or that customers buy at, cannot
+  // disappear — the till resolves a customer's price through the code on both sides.
+  // Retiring the channel is the move that is allowed, and the master form says so.
+  [
+    priceChannelsStore,
+    [
+      { child: customersStore, group: "customers", byName: "priceChannel", from: "code" },
+      {
+        child: productsStore,
+        group: "products priced in it",
+        match: (child, parent) =>
+          ((child as { priceChannels?: { channelCode: string }[] }).priceChannels ?? []).some(
+            (entry) => entry.channelCode === (parent as { code?: string }).code,
+          ),
+      },
+    ],
+  ],
   [brandsStore, [{ child: productsStore, group: "products", byId: "brandId" }]],
   [
     productsStore,
     [
       { child: stockStore, group: "stock records", byId: "productId" },
       { child: adjustmentsStore, group: "stock adjustments", byName: "productName" },
-      { child: transfersStore, group: "stock transfers", byName: "productName" },
+      {
+        child: transfersStore,
+        group: "stock transfers",
+        // Transfers are documents now: the product lives inside the line table.
+        match: (child, parent) =>
+          ((child as { lines?: { productId: string }[] }).lines ?? []).some((l) => l.productId === parent.id),
+      },
       { child: productionOrdersStore, group: "production orders", byId: "productId" },
       { child: recipesStore, group: "recipes", byId: "productId" },
       {
@@ -122,12 +162,11 @@ const EDGES = new Map<AnyCollection, Edge[]>([
       {
         child: transfersStore,
         group: "stock transfers",
-        // A transfer writes both ends into one string ("Main Branch → Mall"),
-        // so an equality check would never match it.
+        // Header rows carry both ends as ids; matching on ids (not the route
+        // string) is what the "references use ids" rule demands.
         match: (child, parent) =>
-          String((child as Record<string, unknown>).branchName ?? "").includes(
-            String((parent as Record<string, unknown>).name ?? ""),
-          ),
+          (child as { fromBranchId?: string; toBranchId?: string }).fromBranchId === parent.id ||
+          (child as { fromBranchId?: string; toBranchId?: string }).toBranchId === parent.id,
       },
     ],
   ],

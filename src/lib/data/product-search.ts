@@ -11,9 +11,26 @@ import type { Product } from "@/types";
 export type ProductPurpose = "sale" | "purchase" | "stock" | "material" | "output";
 
 /**
+ * Every barcode a product answers to: the flat catalog one, each unit's own code
+ * and each unit's extra codes. Uniqueness on the form, catalog search and the
+ * register all go through this one rule, so a code typed on the Units tab can
+ * never hide from a scan at the till.
+ */
+export function barcodesOf(product: Pick<Product, "barcode" | "productUnits">): string[] {
+  const all = [
+    product.barcode,
+    ...(product.productUnits ?? []).flatMap((unit) => [
+      unit.barcode,
+      ...(unit.altBarcodes ?? []),
+    ]),
+  ];
+  return all.map((code) => code.trim()).filter((code) => code !== "");
+}
+
+/**
  * Every string a product should be findable by: name, its second-language name,
- * SKU, the catalog barcode, brand, category, unit and every per-unit code and
- * barcode entered on the product form.
+ * SKU, brand, category, unit and every per-unit code and every barcode entered on
+ * the product form.
  */
 export function productKeywords(product: Product): string[] {
   const units = product.productUnits ?? [];
@@ -21,11 +38,11 @@ export function productKeywords(product: Product): string[] {
     product.name,
     product.nameAlt ?? "",
     product.sku,
-    product.barcode,
     product.brandName,
     product.categoryName,
     product.unitName,
-    ...units.flatMap((unit) => [unit.unitName, unit.unitCode, unit.barcode]),
+    ...units.flatMap((unit) => [unit.unitName, unit.unitCode]),
+    ...barcodesOf(product),
   ]
     .map((value) => value.trim().toLowerCase())
     .filter((value) => value !== "");
@@ -54,8 +71,8 @@ export function searchProducts(products: Product[], query: string): Product[] {
   if (needle === "") return matches;
 
   const rank = (product: Product) => {
-    if (product.barcode.toLowerCase() === needle) return 0;
-    if ((product.productUnits ?? []).some((unit) => unit.barcode.toLowerCase() === needle)) return 0;
+    // Any code the product answers to counts as a scanner hit, extras included.
+    if (barcodesOf(product).some((code) => code.toLowerCase() === needle)) return 0;
     if (product.sku.toLowerCase() === needle) return 1;
     if (product.name.toLowerCase().startsWith(needle)) return 2;
     if (product.name.toLowerCase().includes(needle)) return 3;

@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
+import { PriceChannelField } from "@/components/shared/price-channel-field";
 import { customersStore } from "@/lib/data/collections";
 import { localDay } from "@/lib/dates";
 import type { Customer } from "@/types";
@@ -12,6 +13,8 @@ const customerSchema = z.object({
   phone: z.string().min(7, "Phone is required"),
   email: z.string().email("Not a valid email").optional().or(z.literal("")),
   groupName: z.string().min(1, "Pick a group"),
+  /** A price channel code, or "" for "pays the shelf price". */
+  priceChannel: z.string().optional(),
   creditLimit: z.coerce.number().min(0).default(0),
 });
 
@@ -30,6 +33,7 @@ export function CustomerForm(props: EditableFormProps<Customer> = {}) {
         phone: values.phone,
         email: values.email || null,
         groupName: values.groupName,
+        priceChannel: values.priceChannel?.trim() || undefined,
         creditLimit: values.creditLimit ?? 0,
       })}
       {...props}
@@ -41,6 +45,7 @@ export function CustomerForm(props: EditableFormProps<Customer> = {}) {
           phone: values.phone,
           email: values.email || null,
           groupName: values.groupName,
+          priceChannel: values.priceChannel?.trim() || undefined,
           due: 0,
           creditLimit: values.creditLimit ?? 0,
           loyaltyPoints: 0,
@@ -70,6 +75,13 @@ export function CustomerForm(props: EditableFormProps<Customer> = {}) {
             />
             <TextInput control={control} name="creditLimit" label="Credit limit" type="number" />
           </div>
+          {/* The group is who they are on paper; this is what they pay. Kept apart on
+              purpose: the till reads this field, nothing reads the group. */}
+          <PriceChannelField
+            control={control}
+            current={props.record?.priceChannel}
+            description="What they are charged for anything priced on that list. Left on the base sale price, they pay what the label says."
+          />
         </>
       )}
     </FormDialog>

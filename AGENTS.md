@@ -93,6 +93,11 @@ These are the rules that make this accounting software rather than a form over a
   corrections. A balance shift with no actor is indistinguishable from theft.
 - **Idempotency before retries.** Any write a client may retry needs a key; a timed-out sale
   that lands twice is two sales, two stock deductions and two drawer entries.
+- **The purchase order moves nothing; the purchase invoice is the delivery.** In this shop the
+  supplier's invoice and the goods arrive as one document, so `receivePurchaseInvoice` validates
+  every line, converts it to base units, posts stock and writes the movement rows *before* it
+  stores the invoice. An invoice with no line detail cannot post, and `stockPosted` makes a retry
+  a no-op. A purchase order's status is never the record that goods arrived.
 
 ## Data layer: honest current state
 
@@ -108,6 +113,50 @@ Therefore every new list must be written so it survives the move:
 - ids and codes, not display strings, as the join key;
 - derived values that could get expensive are documented as such;
 - a list's cost must not be "the number of rows in the store".
+
+## Units — base units in the ledger, one conversion at each edge
+
+Stock is stored in **base units** and nothing else. `stock_levels.on_hand`, `stock_movements.
+quantity` and every document line's `quantity` are counts of the product's base unit. A line typed
+"2 Carton ×24" stores 48 and keeps 2 / Carton / 24 in its own snapshot.
+
+`src/lib/data/uom.ts` owns every conversion. Do not write `qty * fraction` or `base / fraction`
+anywhere else.
+
+- **Multiply once, on the way in.** `toBase(quantity, fraction)` is the only multiplication. A form
+  that pre-multiplies and a service that multiplies again turns 48 into 1152. Forms send the typed
+  quantity and the unit name; the service snapshots the fraction and converts.
+- **Never divide.** `25 ÷ 24 = 1.0417` is not a quantity anyone can type back. `fromBase` /
+  `formatQty` decompose into whole packs plus a base remainder ("1 Carton + 1 Piece"). A stock list
+  that shows a rounded quotient will disagree with the shelf, and someone will trust it.
+- **Snapshot the unit on the line, never re-read the product.** `fraction`, `unitName` and
+  `baseUnitName` are copied at write time. If a supplier shrinks a carton from 24 to 12, every
+  earlier document still divides by 24 because it carries its own copy. The product's fraction is
+  only for lines being typed now.
+- **Which quantity is stored depends on whether money depends on it.** Where a line's total is
+  computed from its quantity (sale, purchase order, goods receipt), `quantity` stays in the unit
+  the paper uses and `quantity_base` is a generated column. Where only stock moves (transfer), the
+  stored `quantity` is base and the note is decomposed for printing. Do not "unify" these: turning
+  a sale line's 2 Carton into 48 makes the receipt total 48 × 0.833333.
+- **The base unit is immutable once stock exists.** `on_hand` is a count of it, so re-basing would
+  re-label history rather than convert it. The product form locks the row and
+  `baseUnitChangeError` refuses the write; a real re-base is a new product or an explicit
+  conversion document.
+- **Thresholds are unit-bearing.** `reorder_point`, `ProductThreshold` min/max and `incoming` are
+  compared with `on_hand`, so they must be in the same unit — base. Convert a per-unit threshold
+  with `toBase` before comparing.
+
+Money is the mirror image, and the asymmetry is the whole point:
+
+- **Quantity is additive, money is not.** `2 ctn + 3 pc = 51 pc` exactly, which is why base works
+  for stock. A price is a ratio: `20.00 ÷ 24 = 0.833333…` never terminates.
+- **The line amount is the money truth.** `unit_price` is per the typed unit and `line_total` is
+  what the paper says. A base rate (`baseRate`) is a **derived projection** for valuation and
+  margin — it may never reconstruct a document total, because rounding it leaves the receipt short
+  and the bias is systematic (every line rounds the same way).
+- **A rate is not a stock figure.** When valuation lands, store the inventory VALUE as money and
+  derive the average rate from it. Money sums exactly; `qty × rate` accumulates drift no count can
+  reconcile.
 
 ## Scale rules — read before adding a list, a report or an aggregation
 

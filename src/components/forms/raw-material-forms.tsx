@@ -1,6 +1,7 @@
 "use client";
 
 import { z } from "zod";
+import { toast } from "sonner";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, TextAreaInput, SelectInput } from "@/components/shared/form-field";
 import { LineItemsField } from "@/components/shared/line-items-field";
@@ -11,20 +12,20 @@ import {
   documentTotals,
   dueDateFrom,
   linesSummary,
-  nextDocumentRef,
 } from "@/lib/data/documents";
 import {
   branchesStore,
   brandsStore,
   categoriesStore,
-  movementsStore,
   productsStore,
-  purchaseInvoicesStore,
   suppliersStore,
   unitsStore,
 } from "@/lib/data/collections";
-import { postStock } from "@/lib/data/stock-posting";
-import type { Product, PurchaseInvoice } from "@/types";
+import { InventoryError } from "@/lib/data/stock-posting";
+import { receivePurchaseInvoice } from "@/lib/data/purchasing";
+import { VatField } from "@/components/shared/vat-field";
+import { defaultVatId, vatNameOf, vatRateOf } from "@/lib/data/vat";
+import type { Product } from "@/types";
 
 const branchItems = () => branchesStore.get().map((b) => ({ value: b.id, label: b.name }));
 const supplierItems = () => suppliersStore.get().map((s) => ({ value: s.id, label: s.name }));
@@ -122,6 +123,9 @@ export function RawMaterialForm(props: EditableFormProps = {}) {
 
 export function ReceiveRawMaterialForm() {
   const settings = documentSettings();
+  // Purchase side of the shared VAT master, same default as every other
+  // purchase document.
+  const purchaseVat = defaultVatId("purchase", settings.defaultPurchaseVatId);
   return (
     <FormDialog
       trigger="Receive stock"
@@ -145,7 +149,8 @@ export function ReceiveRawMaterialForm() {
         dueAt: dueDateFrom(settings.supplierTermsDays),
         discountMode: "amount",
         discount: 0,
-        taxRate: settings.defaultTaxRate,
+        vatId: purchaseVat,
+        taxRate: vatRateOf(purchaseVat),
         freight: 0,
         notes: "",
         lines: [{ productId: "", quantity: 1, unitCost: 0, discount: 0, discountMode: "amount" }],
@@ -163,49 +168,76 @@ export function ReceiveRawMaterialForm() {
           freight: values.freight,
           inclusive: settings.taxInclusive,
         });
-        const invoiceNo = nextDocumentRef("purchaseInvoice");
-        purchaseInvoicesStore.add({
-          invoiceNo,
-          supplierName: supplier?.name ?? "",
-          branchName: branch?.name ?? "",
-          at: values.invoiceDate,
-          dueAt: values.dueAt,
-          lines: values.lines.length,
-          total: maths.total,
-          subtotal: maths.subtotal,
-          discount: maths.discount,
-          taxRate: values.taxRate,
-          tax: maths.tax,
-          freight: maths.freight,
-          paid: 0,
-          status: "open",
-          notes: values.notes,
-        } as Omit<PurchaseInvoice, "id">);
-
-        const at = new Date().toISOString();
+        // Moving average, accumulated per material BEFORE the posting moves
+        // `stock` under us. Grouped by product so two lines of the same
+        // material average together instead of the last one winning — the
+        // weighted average is associative, so one pass equals line-by-line.
+        const received = new Map<string, { held: number; qty: number; value: number; cost: number }>();
         for (const line of values.lines) {
-          const product = productsStore.get().find((p) => p.id === line.productId);
+          const product = productsStore.find(line.productId);
           if (!product) continue;
-          const quantity = Number(line.quantity);
-          const unitCost = Number(line.unitCost) || 0;
-          const heldBefore = Math.max(0, product.stock);
-          postStock(product.id, values.branchId, quantity);
-          // Weighted average, so the recipe cost follows what the last delivery cost.
-          const cost =
-            heldBefore > 0
-              ? (heldBefore * product.cost + quantity * unitCost) / (heldBefore + quantity)
-              : unitCost;
-          productsStore.update(product.id, { cost: Math.round(cost * 100) / 100 });
-          movementsStore.add({
-            at,
-            type: "purchase",
-            productName: product.name,
-            sku: product.sku,
-            quantity,
+          const row = received.get(product.id) ?? {
+            held: Math.max(0, product.stock),
+            qty: 0,
+            value: 0,
+            cost: product.cost,
+          };
+          const quantity = Number(line.quantity) || 0;
+          row.qty += quantity;
+          row.value += quantity * (Number(line.unitCost) || 0);
+          received.set(product.id, row);
+        }
+        const costUpdates = [...received.entries()].map(([productId, r]) => {
+          const unitCost = r.qty > 0 ? r.value / r.qty : r.cost;
+          const cost = r.held > 0 ? (r.held * r.cost + r.value) / (r.held + r.qty) : unitCost;
+          return { productId, cost: Math.round(cost * 100) / 100 };
+        });
+
+        try {
+          // Receiving IS the stock movement, for materials exactly as for goods.
+          // The shared writer validates every line first, posts base quantities
+          // and writes a movement row that names its product and branch — then
+          // stores the invoice. Doing it the other way round (invoice first,
+          // stock after) leaves an invoice on the books whose goods never
+          // arrived, which is what this screen used to do.
+          receivePurchaseInvoice({
+            supplierName: supplier?.name ?? "",
+            supplierId: values.supplierId,
             branchName: branch?.name ?? "",
-            reference: invoiceNo,
-            staffName: "Demo Owner",
+            branchId: values.branchId,
+            // What actually arrived, so a later return can be capped per item.
+            // O(1) id lookups — never a scan of the catalog per line.
+            items: values.lines.map((l) => ({
+              productId: l.productId,
+              productName: productsStore.find(l.productId)?.name ?? "",
+              quantity: Number(l.quantity) || 0,
+              unitCost: Number(l.unitCost) || 0,
+              unitName: l.unitName,
+              unitCode: l.unitCode,
+              fraction: l.fraction,
+            })),
+            at: values.invoiceDate,
+            dueAt: values.dueAt,
+            lines: values.lines.length,
+            total: maths.total,
+            subtotal: maths.subtotal,
+            discount: maths.discount,
+            taxRate: values.taxRate,
+            // The purchase VAT type behind the rate, captured at issue time.
+            vatTypeId: values.vatId,
+            vatType: vatNameOf(values.vatId),
+            tax: maths.tax,
+            freight: maths.freight,
+            paid: 0,
+            status: "open",
+            notes: values.notes,
           });
+
+          // Only after the goods are in: the recipe cost follows what was paid.
+          for (const c of costUpdates) productsStore.update(c.productId, { cost: c.cost });
+        } catch (error) {
+          if (error instanceof InventoryError) toast.error(error.message);
+          throw error;
         }
       }}
     >
@@ -220,12 +252,18 @@ export function ReceiveRawMaterialForm() {
             <TextInput control={control} name="dueAt" label="Pay by" type="date" required />
           </div>
           <div className="grid grid-cols-2 gap-4">
-            <TextInput control={control} name="taxRate" label={`${settings.taxLabel} (%)`} type="number" step="0.01" />
+            <VatField
+              control={control}
+              setValue={setValue}
+              scope="purchase"
+              label={`${settings.taxLabel} type`}
+              description="Input VAT on this delivery, from the shared list."
+            />
             <TextInput control={control} name="freight" label="Freight" type="number" step="0.01" />
           </div>
           <div className="space-y-1">
             <span className="text-sm font-medium">Lines</span>
-            <LineItemsField control={control} name="lines" purpose="material" unitLabel="Cost" setValue={setValue} />
+            <LineItemsField control={control} name="lines" purpose="material" unitLabel="Cost" setValue={setValue} taxRateName="taxRate" inclusive={settings.taxInclusive} />
           </div>
           <DocumentTotals
             control={control}

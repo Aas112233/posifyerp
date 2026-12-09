@@ -8,6 +8,8 @@
 import { z } from "zod";
 import { FormDialog } from "@/components/shared/form-dialog";
 import { SelectInput, SwitchInput, TextAreaInput, TextInput } from "@/components/shared/form-field";
+import { VatField } from "@/components/shared/vat-field";
+import { defaultVatId, vatItems } from "@/lib/data/vat";
 import { documentSettings, documentSettingsStore } from "@/lib/data/documents";
 
 const whole = (label: string) =>
@@ -27,7 +29,11 @@ const schema = z.object({
   useYear: z.boolean(),
   padding: z.coerce.number().int("Digits must be a whole number").min(3).max(6),
   taxLabel: z.string().min(1, "Required"),
+  // The defaults are ids into the VAT master now; defaultTaxRate stays as the
+  // sale type's echo for the till maths, kept in step by the picker below.
   defaultTaxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100"),
+  defaultSaleVatId: z.string(),
+  defaultPurchaseVatId: z.string(),
   taxInclusive: z.boolean(),
   customerTermsDays: z.coerce.number().int("Days must be whole").min(0).max(365),
   supplierTermsDays: z.coerce.number().int("Days must be whole").min(0).max(365),
@@ -36,6 +42,10 @@ const schema = z.object({
 
 export function DocumentSettingsForm() {
   const row = documentSettings();
+  // Legacy rows predate the master: preselect the first type in scope so the
+  // form always shows a real default instead of an empty picker.
+  const saleVat = defaultVatId("sale", row.defaultSaleVatId);
+  const purchaseVat = defaultVatId("purchase", row.defaultPurchaseVatId);
   return (
     <FormDialog
       trigger="Edit document settings"
@@ -45,7 +55,7 @@ export function DocumentSettingsForm() {
       successMessage="Document settings saved"
       size="document"
       schema={schema}
-      defaultValues={{}}
+      defaultValues={{ defaultSaleVatId: saleVat, defaultPurchaseVatId: purchaseVat }}
       collection={documentSettingsStore}
       record={row}
       toRecord={(values) => ({
@@ -63,13 +73,15 @@ export function DocumentSettingsForm() {
         padding: values.padding,
         taxLabel: values.taxLabel,
         defaultTaxRate: values.defaultTaxRate,
+        defaultSaleVatId: values.defaultSaleVatId,
+        defaultPurchaseVatId: values.defaultPurchaseVatId,
         taxInclusive: values.taxInclusive,
         customerTermsDays: values.customerTermsDays,
         supplierTermsDays: values.supplierTermsDays,
         invoiceFooter: values.invoiceFooter,
       })}
     >
-      {({ control }) => (
+      {({ control, setValue }) => (
         <>
           <p className="text-xs font-medium uppercase tracking-[0.08em] text-muted-foreground">
             Numbering
@@ -114,12 +126,24 @@ export function DocumentSettingsForm() {
           </p>
           <div className="grid grid-cols-2 gap-4">
             <TextInput control={control} name="taxLabel" label="Tax name" required placeholder="VAT" />
-            <TextInput
+            {/* The two defaults are VAT types, not typed numbers: picking one
+                writes its rate into defaultTaxRate, which the till maths reads. */}
+            <VatField
               control={control}
-              name="defaultTaxRate"
-              label="Default rate (%)"
-              type="number"
-              step="0.01"
+              setValue={setValue}
+              scope="sale"
+              name="defaultSaleVatId"
+              rateName="defaultTaxRate"
+              label="Default sale VAT"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <SelectInput
+              control={control}
+              name="defaultPurchaseVatId"
+              label="Default purchase VAT"
+              items={vatItems("purchase")}
+              description="Purchase documents preselect this type; its rate is claimed as input VAT."
             />
           </div>
           <SwitchInput

@@ -29,6 +29,8 @@ import type {
   LowStockRow,
   BillRow,
   FinancialSummary,
+  VatType,
+  PriceChannelRow,
 } from "@/types";
 
 // ---------------------------------------------------------------------------
@@ -42,10 +44,14 @@ export const branches: Branch[] = [
 ];
 
 export const staff: StaffMember[] = [
-  { id: "st-1", name: "Demo Owner", email: "owner@example.com", role: "Owner", branchId: "br-1", status: "active", createdAt: "2025-01-12" },
-  { id: "st-2", name: "Demo Manager", email: "manager@example.com", role: "Store Manager", branchId: "br-1", status: "active", createdAt: "2025-02-03" },
-  { id: "st-3", name: "Demo Cashier", email: "cashier@example.com", role: "Cashier", branchId: "br-1", status: "active", createdAt: "2025-03-21" },
-  { id: "st-4", name: "Sara Tesfaye", email: "sara@yourstore.com", role: "Administrator", branchId: "br-2", status: "active", createdAt: "2025-05-14" },
+  // Counter PINs are seeded as salted hashes, never the digits themselves, so a
+  // member can open a till without the demo ever holding a plaintext PIN.
+  // Demo codes: Owner 4321 · Manager 2580 · Cashier 1234 · Sara 2468.
+  { id: "st-1", name: "Demo Owner", email: "owner@example.com", role: "Owner", branchId: "br-1", posUserId: "1001", status: "active", createdAt: "2025-01-12", posPinSalt: "pos-owner", posPinHash: "09d72a5d2ef379869969812aceab0626abfab0ca847d8ed5b195c36992598dcd" },
+  { id: "st-2", name: "Demo Manager", email: "manager@example.com", role: "Store Manager", branchId: "br-1", posUserId: "1002", status: "active", createdAt: "2025-02-03", posPinSalt: "pos-manager", posPinHash: "a2611883377e664b974e056febb15b3903aaaba68ca80eea9fa94606a3c89ad3" },
+  { id: "st-3", name: "Demo Cashier", email: "cashier@example.com", role: "Cashier", branchId: "br-1", posUserId: "1003", status: "active", createdAt: "2025-03-21", posPinSalt: "pos-cashier", posPinHash: "3c489b931cd9fdc30e1d51b5a36a6b51fde686de04fab60ad9a2556a61c5d79a" },
+  { id: "st-4", name: "Sara Tesfaye", email: "sara@yourstore.com", role: "Administrator", branchId: "br-2", posUserId: "1004", status: "active", createdAt: "2025-05-14", posPinSalt: "pos-sara", posPinHash: "40920e52f813a9f670e37ca872e7b6a496e661600dc733861eec2e28607bb5a2" },
+  // Invited members have no PIN until they are activated, so they cannot open a counter.
   { id: "st-5", name: "Yonas Bekele", email: "yonas@yourstore.com", role: "Stock Keeper", branchId: "br-2", status: "invited", createdAt: "2026-11-18" },
 ];
 
@@ -75,12 +81,51 @@ export const brands: Brand[] = [
 ];
 
 export const units: Unit[] = [
-  { id: "u-1", name: "Piece", abbreviation: "pc" },
-  { id: "u-2", name: "Kilogram", abbreviation: "kg" },
-  { id: "u-3", name: "Litre", abbreviation: "L" },
-  { id: "u-4", name: "Pack", abbreviation: "pk" },
-  { id: "u-5", name: "Tray", abbreviation: "tr" },
-  { id: "u-6", name: "Carton", abbreviation: "ctn" },
+  // Base units: stock is counted in these, so their fraction is 1.
+  { id: "u-1", name: "Piece", abbreviation: "pc", isBase: true, fraction: 1 },
+  { id: "u-2", name: "Kilogram", abbreviation: "kg", isBase: true, fraction: 1 },
+  { id: "u-3", name: "Litre", abbreviation: "L", isBase: true, fraction: 1 },
+  { id: "u-4", name: "Pack", abbreviation: "pk", isBase: true, fraction: 1 },
+  // Fixed trade packs: the product form offers these fractions automatically.
+  { id: "u-5", name: "Tray", abbreviation: "tr", fraction: 12 },
+  { id: "u-6", name: "Carton", abbreviation: "ctn", fraction: 24 },
+];
+
+// The single VAT master the whole app picks from: sale documents offer the
+// sale/both kinds, purchase documents the purchase/both kinds, and every rate
+// is exactly what is written on this one row.
+export const vatTypes: VatType[] = [
+  { id: "vat-1", name: "Standard", rate: 15, kind: "both", note: "Default rate on most goods." },
+  { id: "vat-2", name: "Reduced", rate: 5, kind: "both" },
+  { id: "vat-3", name: "Zero-rated", rate: 0, kind: "both", note: "Taxed at 0% but still declared." },
+  { id: "vat-4", name: "Exempt", rate: 0, kind: "both", note: "Outside the VAT system entirely." },
+  { id: "vat-5", name: "Input standard", rate: 15, kind: "purchase", note: "Reclaimable VAT on purchases." },
+];
+
+// The price-channel master. RETAIL is the shelf — its per-product prices are what
+// Product.price holds and what a customer with no channel pays. Every other row
+// only overrides, and only for the customers assigned to it. EXPORT is archived on
+// purpose: retired channels stop pricing but stay resolvable, because old sales
+// still name them.
+export const priceChannels: PriceChannelRow[] = [
+  {
+    id: "pc-1",
+    code: "RETAIL",
+    name: "Walk-in retail",
+    note: "The base sale price. Anyone without a channel pays this.",
+    isDefault: true,
+    status: "active",
+  },
+  { id: "pc-2", code: "WHOLESALE", name: "Wholesale", note: "Trade buyers, priced per product.", status: "active" },
+  { id: "pc-3", code: "VIP", name: "VIP list", note: "A small discount off the base sale price.", status: "active" },
+  { id: "pc-4", code: "STAFF", name: "Staff purchase", note: "Employee price, on their own account.", status: "active" },
+  {
+    id: "pc-5",
+    code: "EXPORT",
+    name: "Export / FX",
+    note: "Retired 2026. Kept so past sales still name the list they were sold at.",
+    status: "archived",
+  },
 ];
 
 const productNames = [
@@ -167,6 +212,27 @@ for (const product of products) {
   if (unit) product.unitName = unit;
 }
 
+// Channel overrides, written against the base unit — the unit the till sells in.
+// Only the difference from the shelf price is stored; a product with no row for a
+// channel simply costs the shelf price to that channel's customers, which is the
+// rule in lib/data/pricing.ts, not an accident of this seed.
+const channelDiscountPercent: Record<string, number> = { WHOLESALE: 12, VIP: 8, STAFF: 25 };
+for (const product of products) {
+  if (product.rawMaterial || product.price <= 0) continue;
+  const n = Number(product.id.replace(/\D/g, ""));
+  const code = n % 3 === 0 ? "WHOLESALE" : n % 4 === 0 ? "VIP" : n % 5 === 0 ? "STAFF" : null;
+  if (!code) continue;
+  const off = (channelDiscountPercent[code] ?? 0) / 100;
+  product.priceChannels = [
+    {
+      unitName: product.unitName,
+      channelCode: code,
+      price: Math.round(product.price * (1 - off) * 100) / 100,
+      discount: 0,
+    },
+  ];
+}
+
 export const stockItems: StockItem[] = products.slice(0, 18).map((p, i) => {
   const onHand = p.stock;
   const status = onHand === 0 ? "out" : onHand <= p.reorderPoint ? "low" : "in_stock";
@@ -224,12 +290,19 @@ const firstNames = ["Amara", "Bekele", "Chaltu", "Desta", "Eyob", "Fatuma", "Gir
 export const customers: Customer[] = firstNames.map((first, i) => {
   const last = ["Alemu", "Bekele", "Gebre", "Haile", "Kebede"][i % 5];
   const due = i % 5 === 0 ? Math.round((i * 137) % 4200) : 0;
+  const groupName = ["Walk-in", "Regular", "Wholesale", "VIP"][i % 4];
+  // The group is how the shop files a customer; the channel is what they pay, and
+  // it is a field of its own so one wholesale buyer can be taken off the list
+  // without moving them out of their group.
+  const priceChannel =
+    groupName === "Wholesale" ? "WHOLESALE" : groupName === "VIP" ? "VIP" : undefined;
   return {
     id: `cu-${i + 1}`,
     name: `${first} ${last}`,
     phone: `+251 9${String(10000000 + i * 913721).slice(0, 8)}`,
     email: i % 3 === 0 ? `${first.toLowerCase()}@example.com` : null,
-    groupName: ["Walk-in", "Regular", "Wholesale", "VIP"][i % 4],
+    groupName,
+    priceChannel,
     due,
     creditLimit: due > 0 ? 5000 : 0,
     loyaltyPoints: (i * 53) % 900,
@@ -271,6 +344,13 @@ const methods = paymentTypes.filter((p) => p.atSale).map((p) => p.name);
 export const sales: Sale[] = Array.from({ length: 30 }, (_, i) => {
   const status = saleStatuses[i % saleStatuses.length];
   const total = Math.round((45 + ((i * 911) % 3400)) * 100) / 100;
+  const grand = status === "voided" ? 0 : total;
+  // VAT attribution, arithmetically true: the seeded prices are treated as
+  // tax-inclusive, so net + tax always equals the printed total. Types are
+  // deterministic — mostly Standard, a few Reduced, a couple Zero-rated — so
+  // the tax report has real type groups to show on first load.
+  const rate = i % 7 === 3 ? 5 : i % 11 === 5 ? 0 : 15;
+  const tax = Math.round((grand * rate) / (100 + rate) * 100) / 100;
   return {
     id: `sa-${i + 1}`,
     receiptNo: `SAL-${String(205 - i).padStart(6, "0")}`,
@@ -280,17 +360,48 @@ export const sales: Sale[] = Array.from({ length: 30 }, (_, i) => {
     branchName: i % 4 === 0 ? branches[1].name : branches[0].name,
     channel: i % 2 === 0 ? "in-store" : "back-office",
     items: 1 + (i % 11),
-    total: status === "voided" ? 0 : total,
+    total: grand,
+    subtotal: Math.round((grand - tax) * 100) / 100,
+    tax,
+    taxRate: rate,
+    vatTypeId: rate === 15 ? "vat-1" : rate === 5 ? "vat-2" : "vat-3",
+    vatType: rate === 15 ? "Standard" : rate === 5 ? "Reduced" : "Zero-rated",
     method: methods[i % methods.length],
     status,
   };
 });
+
+// Products the purchasing side can actually order: the pool the seeded PO lines
+// draw from, so price history names real catalog items.
+const purchasableProducts = products.filter(
+  (p) => p.status === "active" && p.purchasable !== false,
+);
 
 export const purchaseOrders: PurchaseOrder[] = Array.from({ length: 12 }, (_, i) => {
   const statuses = ["draft", "sent", "partially_received", "received"] as const;
   const status = statuses[i % statuses.length];
   const at = new Date(Date.now() - (i + 2) * 3 * 86400_000);
   const expected = new Date(at.getTime() + (5 + (i % 6)) * 86400_000);
+  // Line detail, so the price-history dialog and the "last cost" column have a
+  // real trail to read: what was bought, from whom, when, and at what unit cost.
+  // Deterministic index math, never Math.random — the seed must render the same
+  // on the server and the browser.
+  const orderItems = Array.from({ length: 3 + (i % 3) }, (_, k) => {
+    const product = purchasableProducts[(i * 2 + k * 5) % purchasableProducts.length];
+    return {
+      productId: product.id,
+      productName: product.name,
+      quantity: 2 + ((i * 3 + k * 7) % 14),
+      unitCost: Math.round(product.cost * (0.9 + ((i + k * 3) % 18) / 100) * 100) / 100,
+      unitName: product.unitName,
+    };
+  });
+  // Purchase VAT attribution, arithmetically true: the total is treated as
+  // incl. Input standard 15%, so subtotal + tax always equals what the order
+  // shows. One type for all seeds keeps the demo honest — the purchase side
+  // has a single seeded rate.
+  const poTotal = Math.round(900 + ((i * 1837) % 21000));
+  const poTax = Math.round((poTotal * 15) / 115 * 100) / 100;
   return {
     id: `po-${i + 1}`,
     orderNo: `PO-2026-${String(3110 - i)}`,
@@ -298,8 +409,14 @@ export const purchaseOrders: PurchaseOrder[] = Array.from({ length: 12 }, (_, i)
     branchName: branches[i % 2].name,
     at: at.toISOString().slice(0, 10),
     expectedAt: expected.toISOString().slice(0, 10),
-    lines: 3 + (i % 9),
-    total: Math.round(900 + ((i * 1837) % 21000)),
+    lines: orderItems.length,
+    total: poTotal,
+    subtotal: Math.round((poTotal - poTax) * 100) / 100,
+    tax: poTax,
+    taxRate: 15,
+    vatTypeId: "vat-5",
+    vatType: "Input standard",
+    items: orderItems,
     status,
   };
 });

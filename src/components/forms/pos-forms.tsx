@@ -13,7 +13,7 @@
 
 import * as React from "react";
 import { z } from "zod";
-import { KeyRoundIcon, ShieldCheckIcon } from "lucide-react";
+import { AlertTriangleIcon, KeyRoundIcon, ShieldCheckIcon } from "lucide-react";
 import { toast } from "sonner";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { SelectInput, SwitchInput, TextAreaInput, TextInput } from "@/components/shared/form-field";
@@ -28,9 +28,24 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { branchesStore, staffStore } from "@/lib/data/collections";
+import { branchesStore, rolesStore, staffStore } from "@/lib/data/collections";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { createTerminal, posTerminalsStore, setApprovalPin, updateTerminal } from "@/lib/data/pos";
-import type { PosTerminal } from "@/types";
+import { VatField } from "@/components/shared/vat-field";
+import { defaultVatId, vatNameOf, vatRateOf, vatsFor } from "@/lib/data/vat";
+import { documentSettings } from "@/lib/data/documents";
+import {
+  createPosUser,
+  suggestPosUserId,
+  updatePosUserCredentials,
+} from "@/lib/data/pos-session";
+import type { PosTerminal, StaffMember } from "@/types";
 
 const FORMATS: { value: PosTerminal["format"]; label: string }[] = [
   { value: "thermal-80", label: "Thermal 80 mm (standard receipt roll)" },
@@ -65,6 +80,7 @@ const FIELD_TAB: Record<string, FormTab> = {
   branchName: "counter",
   openingCash: "counter",
   taxRate: "money",
+  vatId: "money",
   taxInclusive: "money",
   roundingIncrement: "money",
   receiptPrefix: "money",
@@ -110,6 +126,8 @@ type TerminalFormValues = {
   registerId: string;
   openingCash: number;
   taxRate: number;
+  /** The till's sale VAT type from the shared master; taxRate is its echo. */
+  vatId: string;
   taxInclusive: boolean;
   roundingIncrement: number;
   receiptPrefix: string;
@@ -162,6 +180,7 @@ const terminalSchema = (
       registerId: z.string(),
       openingCash: z.coerce.number().min(0, "Cannot be negative"),
       taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100"),
+      vatId: z.string(),
       taxInclusive: z.boolean(),
       roundingIncrement: z.coerce.number().min(0, "Cannot be negative").max(10, "Too large to be a rounding step"),
       receiptPrefix: z
@@ -294,6 +313,10 @@ function payloadOf(values: TerminalFormValues) {
     registerId: values.registerId,
     openingCash: values.openingCash,
     taxRate: values.taxRate,
+    // Which sale VAT type this counter charges; taxRate above is its echo for
+    // the till maths and for receipts printed before the master existed.
+    vatTypeId: values.vatId,
+    vatType: vatNameOf(values.vatId),
     taxInclusive: values.taxInclusive,
     roundingIncrement: values.roundingIncrement,
     // Stored as numbers so the payment pad can loop over them; typed as one line.
@@ -344,6 +367,13 @@ export function PosTerminalForm({
 }: EditableFormProps<PosTerminal> & { trigger?: string } = {}) {
   const [tab, setTab] = React.useState<FormTab>("counter");
   const record = props.record;
+  // A new till opens on the configured default sale VAT type (VAT screen →
+  // Defaults), with that type's rate, so the first receipt is taxed with the
+  // percentage the shop actually chose.
+  const seed = React.useMemo<Partial<TerminalFormValues>>(() => {
+    const vatId = defaultVatId("sale", documentSettings().defaultSaleVatId);
+    return { ...NEW_TILL, vatId, taxRate: vatRateOf(vatId) };
+  }, []);
 
   const schema = React.useMemo(
     () =>
@@ -370,7 +400,7 @@ export function PosTerminalForm({
       successMessage="Till created"
       editSubmitLabel="Save till"
       size="grid"
-      defaultValues={NEW_TILL as TerminalFormValues}
+      defaultValues={seed as TerminalFormValues}
       schema={schema}
       record={record}
       open={props.open}
@@ -391,13 +421,20 @@ export function PosTerminalForm({
         quickAmountsText: ((row.quickAmounts as number[] | undefined) ?? []).join(", "),
         registerId: (row.registerId as string) ?? "",
         staffNames: (row.staffNames as string[] | undefined) ?? [],
+        // Till rows predate the master: show the sale type that already matches
+        // this till's number, else the default. The rate on the till stays
+        // untouched until the shop actually picks another type.
+        vatId:
+          (row.vatTypeId as string) ||
+          vatsFor("sale").find((v) => v.rate === Number(row.taxRate))?.id ||
+          defaultVatId("sale", documentSettings().defaultSaleVatId),
       })}
       onSubmit={(values) => {
         // Creating writes exactly the payload editing does, plus the id.
         createTerminal({ id: `pos-${Date.now()}`, ...payloadOf(values) } as PosTerminal);
       }}
     >
-      {({ control, register }) => (
+      {({ control, register, setValue }) => (
         <Tabs value={tab} onValueChange={(value) => setTab(value as FormTab)} className="min-w-0">
           <TabsList className="w-full justify-start gap-1 overflow-x-auto">
             {TABS.map((t) => (
@@ -444,7 +481,14 @@ export function PosTerminalForm({
 
           <TabsContent value="money" className="grid gap-4 pt-4">
             <div className="grid grid-cols-3 gap-4">
-              <TextInput control={control} name="taxRate" label="Tax rate (%)" type="number" step="0.01" required />
+              <VatField
+                control={control}
+                setValue={setValue}
+                scope="sale"
+                label="Sale VAT type"
+                required
+                description="Sets this till's tax percentage from the shared list."
+              />
               <TextInput
                 control={control}
                 name="roundingIncrement"
@@ -459,7 +503,7 @@ export function PosTerminalForm({
               control={control}
               name="taxInclusive"
               label="Prices already include the tax"
-              description="On: the tax is carved out of the shelf price and the total stays as marked. Off: tax is added on top."
+              description="On: the tax is carved out of the base sale price and the total stays as marked. Off: tax is added on top."
             />
             <div className="grid grid-cols-2 gap-4">
               <TextInput
@@ -757,6 +801,223 @@ export function ApprovalPinDialog({
           </Button>
           <Button onClick={save} disabled={!valid || busy}>
             {busy ? "Saving…" : "Set PIN"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/**
+ * Mint a counter user, or grant counter access to a member who never had it.
+ *
+ * Lives on POS setup because that is where the operator is standing when they
+ * discover nobody can sign in: the keypad is up, the roster is empty, and the
+ * fix has to be one dialog away — not a trip to the Staff module.
+ *
+ * The PIN is stored as a salted hash; the digits exist only in this dialog.
+ */
+export function PosUserDialog({
+  staff,
+  open,
+  onOpenChange,
+}: {
+  /** Undefined mints a new member; set grants access to an existing one. */
+  staff?: StaffMember;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const roles = rolesStore.get().map((r) => ({ value: r.name, label: r.name }));
+  const branches = branchesStore.get().map((b) => ({ value: b.id, label: b.name }));
+
+  // State is seeded at mount: the parent unmounts this dialog on close, so every
+  // open starts fresh, and the suggested ID reflects who exists *now* rather
+  // than who existed when the page loaded.
+  const [name, setName] = React.useState(staff?.name ?? "");
+  const [email, setEmail] = React.useState(staff?.email ?? "");
+  const [role, setRole] = React.useState(staff?.role ?? roles[0]?.value ?? "");
+  const [branchId, setBranchId] = React.useState(staff?.branchId ?? branches[0]?.value ?? "");
+  const [posUserId, setPosUserId] = React.useState(staff?.posUserId ?? suggestPosUserId());
+  const [pin, setPin] = React.useState("");
+  const [pinAgain, setPinAgain] = React.useState("");
+  const [error, setError] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  const digits = /^\d{4,8}$/;
+  const pinsMatch = pin === pinAgain;
+  const canSubmit =
+    !busy &&
+    digits.test(posUserId) &&
+    digits.test(pin) &&
+    pinsMatch &&
+    (staff || name.trim().length >= 2) &&
+    Boolean(role) &&
+    Boolean(branchId);
+
+  async function save() {
+    if (!canSubmit) return;
+    setBusy(true);
+    const result = staff
+      ? await updatePosUserCredentials({
+          staffId: staff.id,
+          posUserId: posUserId.trim(),
+          pin,
+        })
+      : await createPosUser({
+          name,
+          email,
+          role,
+          branchId,
+          posUserId: posUserId.trim(),
+          pin,
+        });
+    setBusy(false);
+    if (!result.ok) {
+      setError(result.error);
+      return;
+    }
+    onOpenChange(false);
+    toast.success(
+      staff
+        ? `Counter access saved for ${result.staff.name} (ID ${result.staff.posUserId}).`
+        : `${result.staff.name} can now sign in at the keypad with ID ${result.staff.posUserId}.`,
+    );
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <KeyRoundIcon className="size-4" />
+            {staff ? `Counter access · ${staff.name}` : "New counter user"}
+          </DialogTitle>
+          <DialogDescription>
+            {staff
+              ? "Their numeric ID and PIN are what the keypad asks for. Changing either takes effect immediately."
+              : "Creates an active staff member who can sign in at the counter keypad. Their warehouse decides which counters they can open."}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="grid gap-3">
+          {!staff && (
+            <>
+              <label className="grid gap-1.5">
+                <span className="text-sm font-medium">Name</span>
+                <Input
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="e.g. Amina Yusuf"
+                  autoComplete="off"
+                />
+              </label>
+              <label className="grid gap-1.5">
+                <span className="text-sm font-medium">Email (optional)</span>
+                <Input
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@store.com"
+                  autoComplete="off"
+                />
+              </label>
+              <label className="grid gap-1.5">
+                <span className="text-sm font-medium">Role</span>
+                <Select items={roles} value={role || null} onValueChange={(v) => setRole(String(v))}>
+                  <SelectTrigger id="pos-user-role" className="w-full">
+                    <SelectValue placeholder="Pick a role…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {roles.map((r) => (
+                      <SelectItem key={r.value} value={r.value}>
+                        {r.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </label>
+              <label className="grid gap-1.5">
+                <span className="text-sm font-medium">Warehouse</span>
+                <Select items={branches} value={branchId || null} onValueChange={(v) => setBranchId(String(v))}>
+                  <SelectTrigger id="pos-user-branch" className="w-full">
+                    <SelectValue placeholder="Pick a warehouse…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {branches.map((b) => (
+                      <SelectItem key={b.value} value={b.value}>
+                        {b.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </label>
+            </>
+          )}
+
+          <label className="grid gap-1.5">
+            <span className="text-sm font-medium">User ID (4–8 digits)</span>
+            <Input
+              inputMode="numeric"
+              value={posUserId}
+              onChange={(e) => {
+                setPosUserId(e.target.value.replace(/\D/g, "").slice(0, 8));
+                setError(null);
+              }}
+              className="tabular-nums tracking-[0.2em]"
+              autoComplete="off"
+            />
+          </label>
+          <label className="grid gap-1.5">
+            <span className="text-sm font-medium">PIN (4–8 digits)</span>
+            <Input
+              type="password"
+              inputMode="numeric"
+              autoComplete="new-password"
+              value={pin}
+              onChange={(e) => {
+                setPin(e.target.value.replace(/\D/g, "").slice(0, 8));
+                setError(null);
+              }}
+              className="tabular-nums tracking-[0.3em]"
+            />
+          </label>
+          <label className="grid gap-1.5">
+            <span className="text-sm font-medium">Repeat the PIN</span>
+            <Input
+              type="password"
+              inputMode="numeric"
+              autoComplete="new-password"
+              value={pinAgain}
+              onChange={(e) => {
+                setPinAgain(e.target.value.replace(/\D/g, "").slice(0, 8));
+                setError(null);
+              }}
+              className="tabular-nums tracking-[0.3em]"
+            />
+          </label>
+          {pinAgain.length > 0 && pin !== pinAgain && (
+            <p className="text-xs text-destructive">The two PIN entries do not match.</p>
+          )}
+          {error && (
+            <p className="flex items-start gap-1.5 rounded-lg bg-destructive/10 px-3 py-2 text-xs text-destructive">
+              <AlertTriangleIcon className="mt-0.5 size-3.5 shrink-0" />
+              {error}
+            </p>
+          )}
+          {staff?.posPinHash && (
+            <p className="text-xs text-muted-foreground">
+              A PIN is already set for this member. Saving replaces it — the old one stops working
+              immediately.
+            </p>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button onClick={save} disabled={!canSubmit}>
+            {busy ? "Saving…" : staff ? "Save access" : "Create user"}
           </Button>
         </DialogFooter>
       </DialogContent>

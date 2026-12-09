@@ -20,10 +20,26 @@ export const documentSettingsStore = createCollection<DocumentSettings>([
     purchaseInvoiceNext: 1020,
     giftCardPrefix: "GC",
     giftCardNext: 1004,
+    stockReturnPrefix: "RET",
+    stockReturnNext: 5200,
+    purchaseReturnPrefix: "RTN",
+    purchaseReturnNext: 310,
+    adjustmentPrefix: "ADJ",
+    adjustmentNext: 2200,
+    transferPrefix: "TRF",
+    transferNext: 1500,
+    countPrefix: "CNT",
+    countNext: 3200,
     useYear: true,
     padding: 4,
     taxLabel: "VAT",
     defaultTaxRate: 15,
+    // Defaults into the shared VAT master (ids as seeded in mock.ts): sale
+    // documents preselect Standard, purchase documents the reclaimable input
+    // type. Both are editable on the VAT types screen and in Settings →
+    // Documents; this row is the one source either editor writes.
+    defaultSaleVatId: "vat-1",
+    defaultPurchaseVatId: "vat-5",
     taxInclusive: false,
     customerTermsDays: 30,
     supplierTermsDays: 30,
@@ -32,7 +48,18 @@ export const documentSettingsStore = createCollection<DocumentSettings>([
   },
 ]);
 
-export type DocumentKind = "quotation" | "invoice" | "order" | "bill" | "purchaseInvoice" | "giftCard";
+export type DocumentKind =
+  | "quotation"
+  | "invoice"
+  | "order"
+  | "bill"
+  | "purchaseInvoice"
+  | "giftCard"
+  | "stockReturn"
+  | "purchaseReturn"
+  | "adjustment"
+  | "transfer"
+  | "count";
 
 const COUNTERS: Record<
   DocumentKind,
@@ -44,6 +71,11 @@ const COUNTERS: Record<
   bill: { prefix: "billPrefix", next: "billNext", label: "Supplier bill" },
   purchaseInvoice: { prefix: "purchaseInvoicePrefix", next: "purchaseInvoiceNext", label: "Purchase invoice" },
   giftCard: { prefix: "giftCardPrefix", next: "giftCardNext", label: "Gift card" },
+  stockReturn: { prefix: "stockReturnPrefix", next: "stockReturnNext", label: "Sale return" },
+  purchaseReturn: { prefix: "purchaseReturnPrefix", next: "purchaseReturnNext", label: "Purchase return" },
+  adjustment: { prefix: "adjustmentPrefix", next: "adjustmentNext", label: "Stock adjustment" },
+  transfer: { prefix: "transferPrefix", next: "transferNext", label: "Stock transfer" },
+  count: { prefix: "countPrefix", next: "countNext", label: "Stock count" },
 };
 
 /** The one settings row. */

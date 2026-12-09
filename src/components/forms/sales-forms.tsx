@@ -1,8 +1,12 @@
 "use client";
 
+import * as React from "react";
+import { useWatch, type Control, type Path } from "react-hook-form";
 import { z } from "zod";
+import { toast } from "sonner";
 import { FormDialog } from "@/components/shared/form-dialog";
-import { TextAreaInput, TextInput, SelectInput } from "@/components/shared/form-field";
+import { TextAreaInput, TextInput, SelectInput, SwitchInput } from "@/components/shared/form-field";
+import { Input } from "@/components/ui/input";
 import {
   DISCOUNT_MODES,
   documentSettings,
@@ -16,12 +20,16 @@ import { LineItemsField } from "@/components/shared/line-items-field";
 import {
   branchesStore,
   quotationsStore,
-  returnsStore,
   productsStore,
   registersStore,
   salesStore,
 } from "@/lib/data/collections";
 import { defaultPaymentType, paymentTypeItems } from "@/lib/data/payment-types";
+import { recordSaleReturn, saleReturnState } from "@/lib/data/returns";
+import { InventoryError } from "@/lib/data/stock-posting";
+import { VatField } from "@/components/shared/vat-field";
+import { defaultVatId, vatNameOf, vatRateOf } from "@/lib/data/vat";
+import { formatCurrency } from "@/lib/utils";
 import type { Sale } from "@/types";
 // Read through the store so warehouses added on the Warehouses screen appear.
 const branchItems = () => branchesStore.get().map((b) => ({ value: b.id, label: b.name }));
@@ -32,6 +40,9 @@ const branchItems = () => branchesStore.get().map((b) => ({ value: b.id, label: 
  */
 export function SalesInvoiceForm() {
   const settings = documentSettings();
+  // Sale documents prefill from the shared master's sale default; the typed
+  // percentage is gone — the picker below is the only way in.
+  const saleVat = defaultVatId("sale", settings.defaultSaleVatId);
   return (
     <FormDialog
       trigger="New sales invoice"
@@ -49,6 +60,7 @@ export function SalesInvoiceForm() {
         discountMode: z.enum(["amount", "percent"]),
         discount: z.coerce.number().min(0, "Cannot be negative").default(0),
         taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100").default(0),
+        vatId: z.string(),
         notes: z.string(),
         lines: z.array(z.object({
           productId: z.string().min(1, "Pick a product"),
@@ -68,7 +80,8 @@ export function SalesInvoiceForm() {
         amountPaid: 0,
         discountMode: "amount",
         discount: 0,
-        taxRate: settings.defaultTaxRate,
+        vatId: saleVat,
+        taxRate: vatRateOf(saleVat),
         notes: "",
         lines: [{ productId: "", quantity: 1, unitCost: 0, discount: 0, discountMode: "amount" }],
       }}
@@ -107,6 +120,10 @@ export function SalesInvoiceForm() {
           discountMode: values.discountMode,
           lineDiscount: maths.itemDiscount,
           taxRate: values.taxRate,
+          // Which shared type charged the rate, named at issue time so the
+          // document never re-reads the master.
+          vatTypeId: values.vatId,
+          vatType: vatNameOf(values.vatId),
           tax: maths.tax,
           dueAt: values.dueAt,
           notes: values.notes,
@@ -162,18 +179,17 @@ export function SalesInvoiceForm() {
               description="Off the whole invoice. Lines can be discounted on top of this."
             />
             <TextInput control={control} name="discount" label="Discount value" type="number" step="0.01" />
-            <TextInput
+            <VatField
               control={control}
-              name="taxRate"
-              label={`${settings.taxLabel} (%)`}
-              type="number"
-              step="0.01"
+              setValue={setValue}
+              scope="sale"
+              label={`${settings.taxLabel} type`}
               description={settings.taxInclusive ? "Prices typed already include the tax." : "Added on top of the lines."}
             />
           </div>
           <div className="space-y-1">
             <span className="text-sm font-medium">Lines</span>
-            <LineItemsField control={control} name="lines" purpose="sale" unitLabel="Price" setValue={setValue} />
+            <LineItemsField control={control} name="lines" purpose="sale" unitLabel="Price" setValue={setValue} taxRateName="taxRate" inclusive={settings.taxInclusive} />
           </div>
           <DocumentTotals
             control={control}
@@ -198,9 +214,11 @@ export function SalesInvoiceForm() {
 }
 
 export function QuotationForm() {
-  // Tax rate, terms and the numbering all come from Settings → Documents, so the
-  // quote carries the business's rules without the form hardcoding any of them.
+  // Tax type, terms and the numbering all come from Settings → Documents and
+  // the shared VAT master, so the quote carries the business's rules without
+  // the form hardcoding any of them.
   const settings = documentSettings();
+  const saleVat = defaultVatId("sale", settings.defaultSaleVatId);
   return (
     <FormDialog
       trigger="New quotation"
@@ -216,6 +234,7 @@ export function QuotationForm() {
         discountMode: z.enum(["amount", "percent"]),
         discount: z.coerce.number().min(0, "Cannot be negative").default(0),
         taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100").default(0),
+        vatId: z.string(),
         notes: z.string(),
         lines: z.array(z.object({
           productId: z.string().min(1, "Pick a product"),
@@ -231,7 +250,8 @@ export function QuotationForm() {
         validUntil: dueDateFrom(settings.customerTermsDays),
         discountMode: "amount",
         discount: 0,
-        taxRate: settings.defaultTaxRate,
+        vatId: saleVat,
+        taxRate: vatRateOf(saleVat),
         notes: "",
         lines: [{ productId: "", quantity: 1, unitCost: 0, discount: 0, discountMode: "amount" }],
       }}
@@ -267,6 +287,8 @@ export function QuotationForm() {
           // reprinted showing both kinds.
           lineDiscount: maths.itemDiscount,
           taxRate: values.taxRate,
+          vatTypeId: values.vatId,
+          vatType: vatNameOf(values.vatId),
           tax: maths.tax,
           dueAt: values.validUntil,
           notes: values.notes,
@@ -303,18 +325,17 @@ export function QuotationForm() {
               description="Off the whole quote. Lines can be discounted on top of this."
             />
             <TextInput control={control} name="discount" label="Discount value" type="number" step="0.01" />
-            <TextInput
+            <VatField
               control={control}
-              name="taxRate"
-              label={`${settings.taxLabel} (%)`}
-              type="number"
-              step="0.01"
+              setValue={setValue}
+              scope="sale"
+              label={`${settings.taxLabel} type`}
               description={settings.taxInclusive ? "Prices typed already include the tax." : "Added on top of the lines."}
             />
           </div>
           <div className="space-y-1">
             <span className="text-sm font-medium">Lines</span>
-            <LineItemsField control={control} name="lines" purpose="sale" unitLabel="Unit" setValue={setValue} />
+            <LineItemsField control={control} name="lines" purpose="sale" unitLabel="Unit" setValue={setValue} taxRateName="taxRate" inclusive={settings.taxInclusive} />
           </div>
           <DocumentTotals
             control={control}
@@ -338,46 +359,146 @@ export function QuotationForm() {
   );
 }
 
+/**
+ * Per-line return quantities, driven by the chosen receipt. Inputs default to
+ * everything still returnable, because most returns are the whole line.
+ */
+function SaleReturnLines<T extends { saleId: string }>({
+  control,
+  qtys,
+  setQtys,
+}: {
+  control: Control<T>;
+  qtys: Record<string, number>;
+  setQtys: React.Dispatch<React.SetStateAction<Record<string, number>>>;
+}) {
+  const saleId = useWatch({ control, name: "saleId" as Path<T> }) as string;
+  const sale = salesStore.get().find((s) => s.id === saleId);
+  const state = sale ? saleReturnState(sale) : null;
+  // Fresh receipt → fresh defaults: return everything that is still returnable.
+  React.useEffect(() => {
+    if (state) setQtys(Object.fromEntries(state.lines.map((l) => [l.line.productId, l.returnable])));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saleId]);
+  if (!sale || !state) return null;
+  if (!sale.lines?.length)
+    return (
+      <p className="text-xs text-muted-foreground">
+        This receipt carries no item lines (it predates line tracking), so it refunds money only and cannot
+        restock. Newer sales and POS receipts return item by item.
+      </p>
+    );
+  return (
+    <div className="space-y-2">
+      <span className="text-sm font-medium">Items to return</span>
+      {state.lines.map(({ line, alreadyReturned, returnable }) => (
+        <div key={`${saleId}-${line.productId}`} className="grid grid-cols-[1fr_96px_84px_88px] items-center gap-2 text-sm">
+          <span className="min-w-0 truncate">
+            {line.productName}
+            {alreadyReturned > 0 && <span className="ml-1 text-xs text-muted-foreground">({alreadyReturned} already returned)</span>}
+          </span>
+          <span className="text-right tabular-nums text-muted-foreground">{line.quantity} sold</span>
+          <span className="text-right tabular-nums text-muted-foreground">{returnable} returnable</span>
+          <Input
+            type="number"
+            min={0}
+            max={returnable}
+            step="1"
+            disabled={returnable === 0}
+            value={qtys[line.productId] ?? returnable}
+            onChange={(e) => {
+              const raw = Number(e.target.value);
+              const v = Number.isFinite(raw) ? Math.min(Math.max(raw, 0), returnable) : 0;
+              setQtys((prev) => ({ ...prev, [line.productId]: v }));
+            }}
+            aria-label={`Quantity of ${line.productName} to return`}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function ReturnForm() {
+  const [qtys, setQtys] = React.useState<Record<string, number>>({});
   return (
     <FormDialog
       trigger="New return"
-      title="New return"
-      description="Refund a completed sale."
+      title="Return items"
+      description="Refund a completed sale item by item. Choose whether the goods go back on the shelf; a damaged return keeps stock where it is."
       submitLabel="Record return"
+      successMessage="Return recorded"
       schema={z.object({
         saleId: z.string().min(1, "Pick a receipt"),
         amount: z.coerce.number().positive("Refund amount required"),
+        restock: z.boolean(),
+        method: z.string().min(1, "Pick how the refund is paid"),
         reason: z.string().min(2, "Give a short reason"),
       })}
-      defaultValues={{}}
+      defaultValues={{ restock: true, amount: 0, method: defaultPaymentType({ usage: "sale" })?.value ?? "" }}
       onSubmit={(values) => {
-        const sale = salesStore.get().find((s) => s.id === values.saleId);
-        returnsStore.add({
-          receiptNo: sale?.receiptNo ?? "RCP-000000",
-          at: new Date().toISOString(),
-          customerName: sale?.customerName ?? "Walk-in Customer",
-          staffName: "Demo Owner",
-          branchName: sale?.branchName ?? branchesStore.get()[0]?.name ?? "Main Branch",
-          channel: sale?.channel ?? "in-store",
-          items: sale?.items ?? 1,
-          total: values.amount,
-          method: sale?.method ?? "Cash",
-          status: "returned",
-        } as Omit<Sale, "id">);
+        try {
+          recordSaleReturn({ ...values, qtys });
+          setQtys({});
+        } catch (error) {
+          if (error instanceof InventoryError) toast.error(error.message);
+          throw error; // keep the dialog open; nothing was written
+        }
       }}
     >
-      {({ control }) => (
+      {({ control, setValue }) => (
         <>
           <SelectInput
             control={control}
             name="saleId"
             label="Receipt"
             required
-            items={salesStore.get().filter((s) => s.status === "completed").map((s) => ({ value: s.id, label: `${s.receiptNo} · ${s.customerName}` }))}
+            // Bounded: the most recent refunds-in-eligible sales. At production
+            // scale this picker is a searchable server query (receipt number,
+            // customer, date range) — it must never list every sale.
+            items={salesStore
+              .get()
+              .filter((s) => s.status === "completed" || s.status === "part_returned")
+              .slice(-40)
+              .reverse()
+              .map((s) => ({ value: s.id, label: `${s.receiptNo} · ${s.customerName} · ${formatCurrency(s.total)}` }))}
           />
-          <TextInput control={control} name="amount" label="Refund amount" type="number" step="0.01" required />
-          <TextInput control={control} name="reason" label="Reason" required placeholder="e.g. Damaged item" />
+          <SaleReturnLines control={control} qtys={qtys} setQtys={setQtys} />
+          <SwitchInput
+            control={control}
+            name="restock"
+            label="Add returned items back to stock"
+            description="Off for damaged or refused goods: the refund is recorded, stock is not restocked."
+          />
+          <div className="grid grid-cols-2 gap-4">
+            <TextInput
+              control={control}
+              name="amount"
+              label="Refund amount"
+              type="number"
+              step="0.01"
+              required
+              description="Capped at what this sale has not already refunded."
+            />
+            <SelectInput
+              control={control}
+              name="method"
+              label="Refund via"
+              required
+              items={paymentTypeItems({ usage: "sale" })}
+            />
+          </div>
+          <TextAreaInput control={control} name="reason" label="Reason" rows={2} required placeholder="e.g. Damaged item, wrong size" />
+          <button
+            type="button"
+            className="text-left text-xs text-muted-foreground hover:text-foreground"
+            onClick={() => {
+              const sale = salesStore.get().find((s) => s.id === (control._formValues as { saleId?: string }).saleId);
+              if (sale) setValue("amount", saleReturnState(sale).refundable);
+            }}
+          >
+            Fill the full refundable amount
+          </button>
         </>
       )}
     </FormDialog>

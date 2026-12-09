@@ -20,6 +20,18 @@ export type StaffMember = {
   annualLeaveDays?: number;
   /** Monthly gross, used by the payroll run. */
   baseSalary?: number;
+  /**
+   * Salted hash of the member's counter PIN. Only a hash is stored, and only the
+   * server compares it in a real deployment (Argon2id); the browser never holds
+   * the digits. Empty means the member cannot open a counter yet.
+   */
+  posPinHash?: string;
+  posPinSalt?: string;
+  /**
+   * The numeric ID a member types at the counter keypad. Names are for people;
+   * a shared terminal asks for a number a cashier can memorise.
+   */
+  posUserId?: string;
 };
 
 /**
@@ -56,7 +68,20 @@ export type Brand = {
 export type Unit = {
   id: string;
   name: string;
+  /** Doubles as the unit code on products: the product form fills it from here. */
   abbreviation: string;
+  /**
+   * A FIXED number of base units this unit always holds (Carton ×24). Left
+   * undefined when the size varies per product (a "Pack" of 6 or of 10) — the
+   * product form only autowrites a fraction when one exists here.
+   */
+  fraction?: number;
+  /**
+   * A base unit is what stock of a product is counted in — its fraction is 1
+   * by definition, and it is the unit every other unit of the product is
+   * carved from. The product form's first (locked) row may only pick these.
+   */
+  isBase?: boolean;
 };
 
 // Sub-records edited on the product form's tabs. They ride along on the product
@@ -66,6 +91,15 @@ export type ProductUnit = {
   unitName: string;
   unitCode: string;
   barcode: string;
+  /**
+   * Any further code that means this same unit: a vendor's EAN beside the shop's
+   * own, an inner-pack label, a loyalty card. Each one is unique across the whole
+   * catalog — two products answering to one code is a mis-scan at the till — and
+   * all of them are searched, so `barcodesOf()` in lib/data/product-search is the
+   * place that knows the full set. Optional because rows saved before this
+   * existed carry only the one barcode.
+   */
+  altBarcodes?: string[];
   /** How many of this unit make up the base unit: 1 = each, 0.5 = half, 12 = case. */
   fraction: number;
   costPrice: number;
@@ -79,8 +113,39 @@ export type ProductPriceChannel = {
   discount: number;
 };
 
+/**
+ * The price-channel master: a named list price a product can be sold at. One row
+ * per channel (walk-in retail, wholesale, staff…), and the code is what products
+ * and customers store — `ProductPriceChannel.channelCode` and
+ * `Customer.priceChannel` — the same way those records name their unit, branch or
+ * tender rather than linking an id.
+ *
+ * Exactly one row carries `isDefault`: that channel *is* the shelf price, so its
+ * per-product prices are what `Product.price` holds and what an unassigned
+ * customer pays. Every other channel only overrides for the customers assigned to
+ * it. See lib/data/pricing.ts, which is the only place that decides a price.
+ */
+export type PriceChannelRow = {
+  id: string;
+  /** Machine key stored on products and customers: "wholesale". Uppercase, stable. */
+  code: string;
+  /** What the screens call it: "Wholesale". */
+  name: string;
+  note?: string;
+  /** The shelf price. One channel only; the form refuses a second. */
+  isDefault?: boolean;
+  /**
+   * Retiring a channel stops it overriding prices at the till while the products
+   * and customers that name it keep their history — the code on an old sale still
+   * resolves to this row.
+   */
+  status: "active" | "archived";
+};
+
 export type ProductThreshold = {
   unitName: string;
+  /** All three are counted in `unitName`, not in base units — convert with
+   * lib/data/uom toBase before comparing them with an on-hand figure. */
   min: number;
   max: number;
   reorderAlert: number;
@@ -91,6 +156,31 @@ export type ProductTax = {
   rate: number;
   inclusive: boolean;
   exempt: boolean;
+  /**
+   * The shared VAT types this product is bought and sold under (vat_types
+   * rows). saleVatId drives every sale document, purchaseVatId every purchase
+   * one. category/rate stay filled from the sale type for paper and reports
+   * that predate the master — the master is the source, these are its echo.
+   */
+  saleVatId?: string;
+  purchaseVatId?: string;
+};
+
+/**
+ * One VAT classification in the app-wide master: a name, a percentage, and
+ * which side of trade it may be applied to. Every tax picker in the
+ * (purchase, sale, product, till, settings) reads this list instead of typing a
+ * number, so "Standard" means the same percentage everywhere and a rate change
+ * is one edit on one row.
+ */
+export type VatType = {
+  id: string;
+  name: string;
+  /** Percentage, numeric(5,2) in the schema: 15 = 15%. */
+  rate: number;
+  /** sale = output VAT, purchase = input VAT, both = usable either way. */
+  kind: "sale" | "purchase" | "both";
+  note?: string;
 };
 
 export type Product = {
@@ -105,6 +195,7 @@ export type Product = {
   unitName: string;
   price: number;
   cost: number;
+  /** BASE units, the sum of the branch rows. Never a display figure. */
   stock: number;
   reorderPoint: number;
   status: "active" | "archived";
@@ -138,9 +229,11 @@ export type StockItem = {
   sku: string;
   branchId: string;
   branchName: string;
+  /** BASE units — the ledger's unit of truth. Display converts with uom. */
   onHand: number;
   reserved: number;
   incoming: number;
+  /** BASE units, like onHand: the comparison is only valid in one unit. */
   reorderPoint: number;
   status: "in_stock" | "low" | "out";
   /** Stock Counts only: book on-hand at the moment the count was taken. */
@@ -168,12 +261,55 @@ export type StockMovement = {
   note?: string;
 };
 
+/**
+ * A stock transfer is a document (schema: stock_transfers) whose movement
+ * ledger is the per-line transfer_out/transfer_in rows sharing its reference.
+ * Statuses follow the transfer_state enum; the app posts both legs at creation
+ * (status "received"), leaving the earlier states for an approval flow.
+ */
+export type StockTransfer = {
+  id: string;
+  reference: string;
+  at: string;
+  fromBranchId: string;
+  fromBranchName: string;
+  toBranchId: string;
+  toBranchName: string;
+  status: "draft" | "requested" | "approved" | "shipped" | "received" | "declined";
+  staffName: string;
+  notes?: string;
+  lines: {
+    productId: string;
+    productName: string;
+    sku: string;
+    /** Always the BASE-unit quantity — the ledger's unit of truth. */
+    quantity: number;
+    /**
+     * What the typist entered in, when not the base unit (e.g. "box ×12").
+     * Snapshotted, never re-read from the product: a carton that later shrinks
+     * to 12 must not re-interpret this line. `baseUnitName` rides along so a
+     * reprint says "48 Piece" even after the base unit is renamed.
+     */
+    unitName?: string;
+    unitCode?: string;
+    fraction?: number;
+    baseUnitName?: string;
+    baseUnitCode?: string;
+  }[];
+};
+
 export type Customer = {
   id: string;
   name: string;
   phone: string;
   email: string | null;
   groupName: string;
+  /**
+   * The price channel this customer buys at — a `PriceChannelRow.code`. Left empty
+   * they pay the shelf price like anyone else; set, every product priced in that
+   * channel is sold to them at the channel's price. lib/data/pricing.ts applies it.
+   */
+  priceChannel?: string;
   due: number;
   creditLimit: number;
   loyaltyPoints: number;
@@ -203,9 +339,22 @@ export type Sale = {
   items: number;
   total: number;
   method: string;
+  /**
+   * The price channel the line prices came from (`PriceChannelRow.code`), recorded
+   * at the time of sale. Like `lines`, it is a snapshot: renaming or retiring the
+   * channel afterwards must not rewrite what this customer was actually charged at.
+   */
+  priceChannel?: string;
   status: "completed" | "voided" | "returned" | "part_returned" | "due";
   /** The counter that took the money, so a void knows which drawer to reverse. */
   terminalId?: string;
+  /**
+   * The client's key for this sale attempt. A retried request — a double tap, a
+   * dropped connection, a reload — carries the same key, and the sale is written
+   * once. The database enforces it with a unique index, not with a read-then-write
+   * check, which is what makes it hold under two tills at once.
+   */
+  idempotencyKey?: string;
   /**
    * What was actually rung up. A sale that only stores a count cannot be
    * reversed line by line, and a return or a credit note has nothing to read.
@@ -226,6 +375,13 @@ export type Sale = {
   /** Total taken off by the per-line discounts. */
   lineDiscount?: number;
   taxRate?: number;
+  /**
+   * Which shared VAT type produced that rate, captured at issue time: paper
+   * keeps the percentage it was printed with even if the master is edited —
+   * or retired — later.
+   */
+  vatTypeId?: string;
+  vatType?: string;
   tax?: number;
   dueAt?: string;
   notes?: string;
@@ -287,11 +443,35 @@ export type SaleLine = {
   productId: string;
   productName: string;
   sku: string;
+  /**
+   * What the cashier typed. The stock ledger converts it with `fraction`
+   * (lib/data/uom toBase) because stock is stored in base units; the money on
+   * this line is quantity × unitPrice, in the same typed unit. Absent fraction
+   * means the line was rung in base units, which is what the till does today.
+   */
   quantity: number;
+  unitName?: string;
+  unitCode?: string;
+  fraction?: number;
+  baseUnitName?: string;
   unitPrice: number;
   /** Money taken off this line, not a percentage. */
   discount: number;
   lineTotal: number;
+};
+
+/**
+ * One past purchase of a product, as the price-history dialog reads it. `changePct`
+ * is against the purchase before this one, so a cashier or buyer sees a trend,
+ * not just a list of numbers.
+ */
+export type PurchaseHistoryRow = {
+  at: string;
+  supplierName: string;
+  invoiceNo: string;
+  quantity: number;
+  unitCost: number;
+  changePct?: number;
 };
 
 export type PurchaseOrder = {
@@ -299,6 +479,12 @@ export type PurchaseOrder = {
   orderNo: string;
   supplierName: string;
   branchName: string;
+  /**
+   * The warehouse the goods are destined for, as an id. Receiving posts stock
+   * to it, so a name is not enough: two branches can share a name and a rename
+   * would leave the receipt with nowhere to land.
+   */
+  branchId?: string;
   at: string;
   expectedAt: string;
   lines: number;
@@ -310,18 +496,57 @@ export type PurchaseOrder = {
   discountMode?: string;
   lineDiscount?: number;
   taxRate?: number;
+  /** VAT type behind that rate, captured when the order was raised. */
+  vatTypeId?: string;
+  vatType?: string;
   tax?: number;
   freight?: number;
   dueAt?: string;
   notes?: string;
   /**
+   * What was ordered, line by line — captured at order time so receiving can
+   * turn the order into an invoice without re-asking, and so the paper and the
+   * ledger describe the same quantities. Each line keeps the unit it was typed
+   * in, its code and its size (5 Carton ×24 = 120 base).
+   */
+  items?: {
+    productId: string;
+    productName: string;
+    quantity: number;
+    unitCost: number;
+    unitName?: string;
+    unitCode?: string;
+    fraction?: number;
+    baseUnitName?: string;
+  }[];
+  /**
    * Return rows only: what physically left stock (so the ledger and the screen
    * agree), which account or credit the value went to, and why the goods were
-   * sent back.
+   * sent back. Each returned item names the warehouse it actually left from,
+   * which matters when one return draws on several.
    */
-  returnedItems?: { productId: string; productName: string; quantity: number; unitCost: number }[];
+  returnedItems?: {
+    productId: string;
+    productName: string;
+    /** As returned — the same unit it was bought in. */
+    quantity: number;
+    unitCost: number;
+    /** Snapshot, so the stock reversal can convert without re-reading the product. */
+    fraction?: number;
+    baseUnitName?: string;
+    branchId?: string;
+    branchName?: string;
+  }[];
   creditTo?: string;
   returnReason?: string;
+  /** Return rows only: the invoice being returned against (specific-invoice mode). */
+  invoiceNo?: string;
+  returnMode?: "invoice" | "wildcard";
+  supplierId?: string;
+  /** Wildcard returns carry the purchase period they were raised under. */
+  periodFrom?: string;
+  periodTo?: string;
+  warehouseMode?: "single" | "multi";
 };
 
 /**
@@ -341,11 +566,41 @@ export type PurchaseInvoice = {
   subtotal?: number;
   discount?: number;
   taxRate?: number;
+  /** Which shared VAT type charged that rate, as bought at the time. */
+  vatTypeId?: string;
+  vatType?: string;
   tax?: number;
   freight?: number;
   paid: number;
   status: "open" | "part_paid" | "paid";
+  /**
+   * Set when this invoice has moved stock. In this shop the supplier's invoice
+   * and the delivery are one document, so creating the invoice IS the receipt:
+   * it posts the lines to the branch and writes a movement per line. The flag
+   * is what makes a retry idempotent — an invoice that already posted must
+   * never post twice.
+   */
+  stockPosted?: boolean;
+  postedAt?: string;
   notes?: string;
+  /**
+   * The purchase detail a return needs: who and where as ids (the names ride
+   * along for paper), and what was invoiced line by line. Optional because
+   * invoices seeded before item capture only ever recorded a line count.
+   */
+  supplierId?: string;
+  branchId?: string;
+  items?: {
+    productId: string;
+    productName: string;
+    quantity: number;
+    unitCost: number;
+    /** The unit the line was typed in, with its code and size, when not base. */
+    unitName?: string;
+    unitCode?: string;
+    fraction?: number;
+    baseUnitName?: string;
+  }[];
 };
 
 /** App-wide preferences. One row; Settings → General edits the currency. */
@@ -353,6 +608,15 @@ export type AppSettings = {
   id: string;
   /** ISO 4217 code — "USD", "EUR", "KES"… every formatter reads it. */
   currency: string;
+  /**
+   * The master decimal places. Money displays round to moneyDecimals (0 for
+   * dinar-style currencies, 2 standard, 3 for a dinar-with-mills shop);
+   * quantities to quantityDecimals. Stored values are never truncated by
+   * these — they govern what the app SHOWS, and the rounding helpers apply
+   * them at the boundary where a number is typed back.
+   */
+  moneyDecimals?: number;
+  quantityDecimals?: number;
 };
 
 /**
@@ -372,6 +636,22 @@ export type AppSettings = {
   purchaseInvoicePrefix: string;
   purchaseInvoiceNext: number;
   /**
+   * Inventory document sequences. They share the settings counter machinery
+   * because a number must survive the session and never be reused — scanning
+   * existing rows for the next free number costs a table read per posting and
+   * races against itself the moment two counters run at once.
+   */
+  stockReturnPrefix: string;
+  stockReturnNext: number;
+  purchaseReturnPrefix: string;
+  purchaseReturnNext: number;
+  adjustmentPrefix: string;
+  adjustmentNext: number;
+  transferPrefix: string;
+  transferNext: number;
+  countPrefix: string;
+  countNext: number;
+  /**
    * Gift card numbers come out of the same sequence machinery as the paper
    * documents, because a card code has to be unique for the same reason an
    * invoice number does: two cards reading GC-1004 means two people spending one
@@ -385,7 +665,15 @@ export type AppSettings = {
   padding: number;
   /** Column heading on documents: VAT, GST, Sales tax… */
   taxLabel: string;
+  /**
+   * Default rates, now as ids into the shared VAT master: sale documents
+   * prefill from defaultSaleVatId, purchase ones from defaultPurchaseVatId.
+   * defaultTaxRate stays as the sale type's echo for anything still reading a
+   * bare number (the till maths); the settings form keeps them in step.
+   */
   defaultTaxRate: number;
+  defaultSaleVatId?: string;
+  defaultPurchaseVatId?: string;
   /** When true the prices typed already include the tax. */
   taxInclusive: boolean;
   /** Days from the document date to when the customer must pay. */
@@ -567,6 +855,13 @@ export type CartLine = {
   price: number;
   quantity: number;
   discount: number;
+  /**
+   * Who set `price`. "channel" means the customer's price channel did, so changing
+   * the customer may move it again; "manual" means the cashier typed it and no
+   * recalculation is allowed to touch it. Absent means the shelf price — including
+   * a cart held before channels existed, which stays at its shelf price.
+   */
+  priceSource?: "shelf" | "channel" | "manual";
 };
 
 // ---- Row types used by forms and their pages ----
@@ -963,6 +1258,9 @@ export type PosTerminal = {
   // ---- Money rules the till applies to a sale ------------------------------
   /** Value added tax percentage charged at this counter. */
   taxRate: number;
+  /** The shared VAT type that rate came from (sale scope). */
+  vatTypeId?: string;
+  vatType?: string;
   /** Cash rounding applied to the grand total, 0 to switch it off. */
   roundingIncrement: number;
   /** Shortcut buttons on the payment pad, ascending. */

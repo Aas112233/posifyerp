@@ -1,8 +1,9 @@
 "use client";
 
 import { z } from "zod";
+import { useWatch, type Control } from "react-hook-form";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
-import { TextInput, SelectInput } from "@/components/shared/form-field";
+import { SwitchInput, TextInput, SelectInput } from "@/components/shared/form-field";
 import { categoriesStore, brandsStore, unitsStore, optionTemplatesStore } from "@/lib/data/collections";
 import type { Category, Brand, Unit, OptionTemplateRow } from "@/types";
 
@@ -70,24 +71,76 @@ export function UnitForm(props: EditableFormProps<Unit> = {}) {
       title="New unit of measure"
       submitLabel="Create unit"
       collection={unitsStore}
-      toRecord={(values) => ({ name: values.name, abbreviation: values.abbreviation })}
+      toRecord={(values) => ({
+        name: values.name,
+        abbreviation: values.abbreviation,
+        isBase: values.isBase,
+        // A base unit is the yardstick stock is counted in: fraction 1, always.
+        // Otherwise blank stays blank — a unit with no fixed size must not
+        // autowrite a fraction onto products that trade in it.
+        fraction: values.isBase ? 1 : values.fraction && values.fraction > 0 ? values.fraction : undefined,
+      })}
       {...props}
       schema={z.object({
         name: z.string().min(1, "Name is required"),
         abbreviation: z.string().min(1, "Abbreviation required"),
+        isBase: z.boolean(),
+        fraction: z.coerce.number().min(0).optional(),
       })}
-      defaultValues={{}}
+      defaultValues={{ isBase: false, fraction: 0 }}
       onSubmit={(values) => {
-        unitsStore.add({ name: values.name, abbreviation: values.abbreviation } as Omit<Unit, "id">);
+        unitsStore.add({
+          name: values.name,
+          abbreviation: values.abbreviation,
+          isBase: values.isBase,
+          fraction: values.isBase ? 1 : values.fraction && values.fraction > 0 ? values.fraction : undefined,
+        } as Omit<Unit, "id">);
       }}
     >
-      {({ control }) => (
-        <div className="grid grid-cols-2 gap-4">
-          <TextInput control={control} name="name" label="Name" required placeholder="Kilogram" />
-          <TextInput control={control} name="abbreviation" label="Abbreviation" required placeholder="kg" />
-        </div>
-      )}
+      {(ctx) => <UnitFields control={ctx.control as never} />}
     </FormDialog>
+  );
+}
+
+// A real component, not an inline callback: the isBase watch must be a hook
+// call in a component body, and a base unit's fraction is 1 by definition —
+// asking for one would invite a number the model forbids.
+type UnitFormValues = { name: string; abbreviation: string; isBase: boolean; fraction?: number };
+
+function UnitFields({ control }: { control: Control<UnitFormValues> }) {
+  const isBase = useWatch({ control, name: "isBase" });
+  return (
+    <div className="grid gap-4">
+      <div className="grid grid-cols-2 gap-4">
+        <TextInput control={control} name="name" label="Name" required placeholder="Kilogram" />
+        <TextInput
+          control={control}
+          name="abbreviation"
+          label="Abbreviation"
+          required
+          placeholder="kg"
+          description="This doubles as the unit code: product forms fill their unit code from it."
+        />
+      </div>
+      <div className="grid gap-1 rounded-lg border p-3">
+        <SwitchInput
+          control={control}
+          name="isBase"
+          label="Base unit"
+          description="Stock is counted in this unit (its fraction is 1). Only base units can be a product's first, locked unit row."
+        />
+      </div>
+      {!isBase && (
+        <TextInput
+          control={control}
+          name="fraction"
+          label="Fixed unit fraction (optional)"
+          type="number"
+          step="0.001"
+          description="How many base units one of these always holds, e.g. Carton = 24 pieces. Leave 0 when the size varies per product."
+        />
+      )}
+    </div>
   );
 }
 

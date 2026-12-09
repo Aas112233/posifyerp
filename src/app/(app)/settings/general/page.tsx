@@ -2,24 +2,21 @@
 
 import Link from "next/link";
 import * as React from "react";
-import { useForm, Controller } from "react-hook-form";
+import { useForm } from "react-hook-form";
 import { CheckCircle2Icon } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { CURRENCY_OPTIONS, appSettingsStore, setCurrency } from "@/lib/data/app-settings";
+import { CURRENCY_OPTIONS, appSettingsStore, setCurrency, setMoneyDecimals, setQuantityDecimals } from "@/lib/data/app-settings";
 import { useCollection } from "@/lib/data/store";
 
 type SettingsValues = {
   storeName: string;
-  taxRate: number;
   timezone: string;
   askCustomer: boolean;
   autoPrint: boolean;
@@ -29,10 +26,9 @@ type SettingsValues = {
 
 export default function Page() {
   const [saved, setSaved] = React.useState(false);
-  const { register, control, handleSubmit } = useForm<SettingsValues>({
+  const { register, handleSubmit } = useForm<SettingsValues>({
     defaultValues: {
       storeName: "Posify Demo Store",
-      taxRate: 15,
       timezone: "GMT+3",
       priceOverride: false,
       askCustomer: false,
@@ -96,8 +92,62 @@ export default function Page() {
               <p className="text-xs text-muted-foreground">Applies across the app immediately.</p>
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="taxRate">Tax rate (%)</Label>
-              <Input id="taxRate" type="number" step="0.01" {...register("taxRate")} />
+              <Label>Tax rates</Label>
+              <p className="text-sm text-muted-foreground">
+                Rates are not typed on this screen. The whole app — sale and purchase
+                documents, products, tills — picks from one shared VAT list.
+              </p>
+              <Button
+                variant="outline"
+                size="sm"
+                className="w-fit"
+                render={<Link href="/accounting/vat" />}
+              >
+                Manage VAT types
+              </Button>
+            </div>
+            {/* The decimal master: what the app SHOWS, everywhere, at once.
+                Money 0 fits dinar-style currencies, 3 fits mills; quantities
+                default 3 for half-gram trades. */}
+            <div className="grid gap-2">
+              <Label htmlFor="moneyDecimals">Money decimals</Label>
+              <Select
+                items={[0, 1, 2, 3, 4].map((n) => ({ value: String(n), label: n === 2 ? "2 (standard)" : String(n) }))}
+                value={String(appSettings.moneyDecimals ?? 2)}
+                onValueChange={(value) => setMoneyDecimals(Number(value))}
+              >
+                <SelectTrigger id="moneyDecimals" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {[0, 1, 2, 3, 4].map((n) => (
+                    <SelectItem key={n} value={String(n)}>
+                      {n === 2 ? "2 (standard)" : n === 0 ? "0 — no cents shown" : String(n)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">Every amount in the app rounds its display to this.</p>
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="qtyDecimals">Quantity decimals</Label>
+              <Select
+                items={[0, 1, 2, 3].map((n) => ({ value: String(n), label: n === 3 ? "3 (finest)" : String(n) }))}
+                value={String(appSettings.quantityDecimals ?? 3)}
+                onValueChange={(value) => setQuantityDecimals(Number(value))}
+              >
+                <SelectTrigger id="qtyDecimals" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {[0, 1, 2, 3].map((n) => (
+                    <SelectItem key={n} value={String(n)}>
+                      {n === 3 ? "3 (finest)" : String(n)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">Stock counts, line quantities and on-hand readouts follow this.</p>
             </div>
             <div className="grid gap-2">
               <Label htmlFor="timezone">Timezone</Label>

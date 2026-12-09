@@ -12,6 +12,8 @@ import {
   categories,
   brands,
   units,
+  vatTypes,
+  priceChannels,
   branches,
   paymentTypes,
   stockItems,
@@ -50,6 +52,8 @@ import type {
   CustomerReceiptRow,
   RecipeRow,
   ProductionOrder,
+  StockMovement,
+  StockTransfer,
 } from "@/types";
 
 // ---- Catalog ----
@@ -57,6 +61,12 @@ export const productsStore = createCollection(products);
 export const categoriesStore = createCollection(categories);
 export const brandsStore = createCollection(brands);
 export const unitsStore = createCollection(units);
+// The app-wide VAT master: one row per type, read by every tax picker.
+export const vatTypesStore = createCollection(vatTypes);
+// The price-channel master: which list prices exist. Products store a row per
+// channel they are priced in, customers store the one channel they buy at, and
+// lib/data/pricing.ts is the only place that turns the two into a price.
+export const priceChannelsStore = createCollection(priceChannels);
 
 export const optionTemplatesStore = createCollection<OptionTemplateRow>([
   { id: "t-1", name: "Size", options: ["S", "M", "L", "XL"], products: 12 },
@@ -99,13 +109,76 @@ export const registersStore = createCollection(registers);
 export const branchesStore = createCollection(branches);
 export const stockStore = createCollection(stockItems);
 export const adjustmentsStore = createCollection(stockMovements.filter((m) => m.type === "adjustment"));
-export const transfersStore = createCollection(stockMovements.filter((m) => m.type === "transfer_in" || m.type === "transfer_out"));
+
+/**
+ * Transfers as documents: one row per movement reference, its legs collected
+ * into a line table. The ledger keeps recording per-line transfer_out/in
+ * movements (stock_movements); this store is the header the screen shows
+ * (stock_transfers + stock_transfer_lines in schema.sql).
+ */
+export const transfersStore = createCollection<StockTransfer>(
+  (() => {
+    const byRef = new Map<string, StockMovement[]>();
+    for (const m of stockMovements) {
+      if (m.type !== "transfer_in" && m.type !== "transfer_out") continue;
+      byRef.set(m.reference, [...(byRef.get(m.reference) ?? []), m]);
+    }
+    return [...byRef.entries()].map(([ref, legs]) => {
+      const out = legs.find((l) => l.type === "transfer_out") ?? legs[0];
+      const inLeg = legs.find((l) => l.type === "transfer_in") ?? legs[0];
+      const arrow = String(out.branchName).split(" → ");
+      return {
+        id: `tr-${ref}`,
+        reference: ref,
+        at: out.at,
+        fromBranchId: branches.find((b) => b.name === (arrow[1] ? arrow[0] : out.branchName))?.id ?? "",
+        fromBranchName: arrow[1] ? arrow[0] : out.branchName,
+        toBranchId: branches.find((b) => b.name === (arrow[1] ? arrow[1] : inLeg.branchName))?.id ?? "",
+        toBranchName: arrow[1] ? arrow[1] : inLeg.branchName,
+        status: "received" as const,
+        staffName: out.staffName,
+        lines: legs.map((l) => ({
+          productId: l.sku, // seeds carry no product ids; sku is the only key that survives
+          productName: l.productName,
+          sku: l.sku,
+          quantity: Math.abs(l.quantity),
+        })),
+      };
+    });
+  })(),
+);
 export const countsStore = createCollection(stockItems.slice(0, 8));
 export const openingStore = createCollection(stockItems);
 export const movementsStore = createCollection(stockMovements);
 
 // ---- Purchases ----
 export const purchaseOrdersStore = createCollection(purchaseOrders);
+
+/**
+ * Seeded invoices predate item capture; the return forms need lines, so give
+ * each seed invoice a deterministic breakdown whose value equals the invoice
+ * subtotal. Same inputs every load — the demo never shifts under the user.
+ */
+function seedInvoiceItems(po: (typeof purchaseOrders)[number], n: number) {
+  const pool = products.filter((p) => p.purchasable !== false);
+  if (pool.length === 0) return [];
+  const picks = [pool[n % pool.length], pool[(n + 4) % pool.length], pool[(n + 9) % pool.length]];
+  const qtys = [4 + (n % 6), 2 + (n % 5), 1 + (n % 3)];
+  const lines = picks.map((p, k) => ({
+    productId: p.id,
+    productName: p.name,
+    quantity: qtys[k],
+    unitCost: p.cost,
+  }));
+  const sum = lines.reduce((s, l) => s + l.quantity * l.unitCost, 0);
+  const target = po.subtotal ?? po.total;
+  if (sum > 0 && target > 0) {
+    const factor = target / sum;
+    for (const l of lines) l.unitCost = Math.round(l.unitCost * factor * 100) / 100;
+  }
+  return lines;
+}
+
 export const purchaseInvoicesStore = createCollection<PurchaseInvoice>(
   purchaseOrders
     .filter((p) => p.status === "received" || p.status === "partially_received")
@@ -114,7 +187,10 @@ export const purchaseInvoicesStore = createCollection<PurchaseInvoice>(
       invoiceNo: `PINV-2026-${String(1010 + i).padStart(4, "0")}`,
       poNo: p.orderNo,
       supplierName: p.supplierName,
+      supplierId: suppliers.find((s) => s.name === p.supplierName)?.id,
       branchName: p.branchName,
+      branchId: branches.find((b) => b.name === p.branchName)?.id,
+      items: seedInvoiceItems(p, i),
       at: p.expectedAt || p.at,
       dueAt: p.dueAt,
       lines: p.lines,
@@ -123,6 +199,9 @@ export const purchaseInvoicesStore = createCollection<PurchaseInvoice>(
       discount: p.discount,
       taxRate: p.taxRate,
       tax: p.tax,
+      // The type travels with the numbers it produced.
+      vatTypeId: p.vatTypeId,
+      vatType: p.vatType,
       freight: p.freight,
       paid: 0,
       status: "open" as const,

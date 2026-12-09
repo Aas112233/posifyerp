@@ -29,7 +29,8 @@ import {
   stockStore,
 } from "@/lib/data/collections";
 import { createCollection } from "@/lib/data/store";
-import { InventoryError, postStock, stockRowOf } from "@/lib/data/stock-posting";
+import { InventoryError, postStock, stockRowOf, stockRowsOfProduct } from "@/lib/data/stock-posting";
+import { round3, toBase } from "@/lib/data/uom";
 import { cardById, redeemGiftCard, refundToCard, spendableOf } from "@/lib/data/gift-cards";
 import {
   earnForSale,
@@ -40,7 +41,6 @@ import {
   reverseLoyaltyForVoid,
 } from "@/lib/data/loyalty";
 
-const round3 = (value: number) => Math.round(value * 1000) / 1000;
 import type {
   CartLine,
   CashMove,
@@ -359,6 +359,16 @@ export function createTerminal(row: PosTerminal, actor = "POS setup") {
  * belongs to a counter — two registers must never share one — so it is stored
  * per row. POS setup refuses a duplicate prefix, which is what keeps two tills
  * from issuing the same number.
+ *
+ * The read-then-write below is atomic inside one tab (JavaScript is single
+ * threaded) but not across two devices. The server owns this counter:
+ *
+ *     UPDATE receipt_sequences SET next_number = next_number + 1
+ *      WHERE terminal_id = $1
+ *  RETURNING next_number;
+ *
+ * which serialises the allocation on the row lock. A gap in the sequence is
+ * acceptable — a refused sale, a void, a reprint — a duplicate is not.
  */
 export function nextReceiptNumber(terminalId?: string): string {
   const terminal = terminalById(terminalId);
@@ -455,8 +465,12 @@ export const saleLinesOf = (lines: CartLine[]): SaleLine[] =>
 export function assertSaleStock(terminal: PosTerminal, lines: SaleLine[]) {
   const wanted = new Map<string, { qty: number; name: string }>();
   for (const line of lines) {
+    // Stock is counted in base units, the basket is rung in whatever unit the
+    // cashier picked: one carton of 24 has to be checked as 24, or the till
+    // happily sells 24× the shelf.
+    const qty = toBase(line.quantity, line.fraction);
     const prev = wanted.get(line.productId);
-    wanted.set(line.productId, { qty: round3((prev?.qty ?? 0) + line.quantity), name: prev?.name ?? line.productName });
+    wanted.set(line.productId, { qty: round3((prev?.qty ?? 0) + qty), name: prev?.name ?? line.productName });
   }
 
   const branch = branchesStore.get().find((b) => b.name === terminal.branchName);
@@ -464,11 +478,11 @@ export function assertSaleStock(terminal: PosTerminal, lines: SaleLine[]) {
     const product = productsStore.get().find((p) => p.id === productId);
     if (!product) throw new InventoryError(`${name} is no longer in the catalog — nothing was sold.`);
     const row = branch ? stockRowOf(productId, branch.id) : undefined;
-    const elsewhere = round3(stockStore.get().reduce((sum, s) => (s.productId === productId ? sum + Math.max(0, s.onHand) : sum), 0));
+    const elsewhere = round3(stockRowsOfProduct(productId).reduce((sum, s) => sum + Math.max(0, s.onHand), 0));
     const coverable = row ? row.onHand : elsewhere > 0 ? elsewhere : product.stock;
     if (coverable < qty)
       throw new InventoryError(
-        `Not enough ${product.name}: ${qty} requested, ${coverable} available at ${terminal.branchName}.`,
+        `You requested ${qty} of ${product.name}, but only ${coverable} are available at ${terminal.branchName}. Nothing was sold.`,
       );
   }
 }
@@ -490,7 +504,9 @@ export function postSaleStock(
   const branchId = branch?.id ?? branchesStore.get()[0]?.id ?? "br-1";
   const at = new Date().toISOString();
   for (const line of lines) {
-    const delta = direction * line.quantity;
+    // The same conversion the stock check used — a sale rung in cartons takes
+    // 24 out of the shelf per carton, and a void puts back exactly what it took.
+    const delta = direction * toBase(line.quantity, line.fraction);
     postStock(line.productId, branchId, delta);
     movementsStore.add({
       at,
@@ -696,6 +712,17 @@ export type PosSaleInput = {
   customerName: string;
   cashierName: string;
   method: string;
+  /**
+   * The price list (`PriceChannelRow.code`) the line prices were taken from, decided
+   * by lib/data/pricing.ts. Kept as a snapshot on the sale: tomorrow's rename or
+   * retirement of that list must not rewrite what this customer was charged.
+   */
+  priceChannel?: string;
+  /**
+   * The attempt's own key. A retry after a dropped response, or a second tap on
+   * a slow tablet, arrives with the same key and must not charge twice.
+   */
+  idempotencyKey?: string;
   /** Set whenever the sale belongs to somebody, which loyalty always does. */
   customerId?: string;
   /**
@@ -768,12 +795,28 @@ export function assertTenders(totals: PosTotals, tenders: SaleTender[] | undefin
 }
 
 /**
+ * The last few attempts that were written, keyed by their idempotency key. A
+ * retry is almost always seconds old, so a small recent window is enough in the
+ * browser; the durable guarantee is a unique index on the column, which is what
+ * holds when two devices race. Bounded so a long shift cannot grow it.
+ */
+const RECENT_SALE_KEYS = new Map<string, Sale>();
+const RECENT_SALE_KEY_LIMIT = 500;
+
+/**
  * Write the sale and move everything it touches, in one call: the sales row with
  * its lines, the branch stock, the movement log, the drawer and the audit trail.
  * Splitting these across the screen is how a sale ends up in one ledger and not
  * the other.
  */
 export function recordPosSale(input: PosSaleInput): Sale {
+  // A replay returns the sale it already wrote. Nothing is charged twice, and the
+  // cashier sees the receipt they were waiting for instead of an error.
+  if (input.idempotencyKey) {
+    const seen = RECENT_SALE_KEYS.get(input.idempotencyKey);
+    if (seen) return seen;
+  }
+
   const { terminal, lines, totals } = input;
   const saleLines = saleLinesOf(lines);
   // Fail before the first write: a sale that cannot be covered by stock must
@@ -798,6 +841,7 @@ export function recordPosSale(input: PosSaleInput): Sale {
     method: input.method,
     status: "completed",
     terminalId: terminal.id,
+    idempotencyKey: input.idempotencyKey,
     lines: saleLines,
     // The maths the sale was priced with, so the sales list and a later credit
     // note can show how the total was reached. `subtotal` is the gross of the
@@ -809,6 +853,8 @@ export function recordPosSale(input: PosSaleInput): Sale {
     taxRate: terminal.taxRate,
     tax: totals.tax,
     customerId: input.customerId,
+    // Which list these line prices came from, written at the moment of sale.
+    priceChannel: input.priceChannel,
     tenders: input.tenders,
     pointsEarned: earn?.points,
     pointsRedeemed: spend || undefined,
@@ -870,6 +916,15 @@ export function recordPosSale(input: PosSaleInput): Sale {
       .filter(Boolean)
       .join(" · "),
   });
+
+  if (input.idempotencyKey) {
+    RECENT_SALE_KEYS.set(input.idempotencyKey, sale);
+    // Oldest first out of the map, so the window stays bounded without a sweep.
+    if (RECENT_SALE_KEYS.size > RECENT_SALE_KEY_LIMIT) {
+      const oldest = RECENT_SALE_KEYS.keys().next().value;
+      if (oldest) RECENT_SALE_KEYS.delete(oldest);
+    }
+  }
   return sale;
 }
 

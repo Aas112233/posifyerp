@@ -1,10 +1,12 @@
 "use client";
 
+import { BadgePercent } from "lucide-react";
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
 import { CustomerForm } from "@/components/forms/customer-form";
 import { customersStore } from "@/lib/data/collections";
 import { useCollection } from "@/lib/data/store";
 import { balanceOf, cardsOfCustomer } from "@/lib/data/gift-cards";
+import { channelIsRetired, channelNameOf } from "@/lib/data/pricing";
 import type { Customer } from "@/types";
 import { formatCurrency } from "@/lib/utils";
 
@@ -30,6 +32,23 @@ const columns: Column<Customer>[] = [
   { key: "visits", header: "Visits", align: "right", cell: (r) => r.visits, sortValue: (r) => r.visits },
   { key: "spent", header: "Total spent", align: "right", cell: (r) => <span className="font-medium tabular-nums">{formatCurrency(r.totalSpent)}</span>, sortValue: (r) => r.totalSpent },
   { key: "due", header: "Due", align: "right", cell: (r) => <span className={r.due > 0 ? "font-medium tabular-nums text-red-600 dark:text-red-400" : "tabular-nums text-muted-foreground"}>{formatCurrency(r.due)}</span>, sortValue: (r) => r.due },
+  {
+    key: "priceChannel",
+    header: "Price list",
+    // Resolved at render, not when this module loads: the master can change during
+    // the session, and a retired list still has to be readable on the customer.
+    cell: (r) =>
+      r.priceChannel ? (
+        <span className="inline-flex items-center gap-1 text-xs">
+          <BadgePercent className="size-3 text-muted-foreground" />
+          {channelNameOf(r.priceChannel) || r.priceChannel}
+          {channelIsRetired(r.priceChannel) && <span className="text-muted-foreground">(retired)</span>}
+        </span>
+      ) : (
+        <span className="text-xs text-muted-foreground">Base sale price</span>
+      ),
+    sortValue: (r) => channelNameOf(r.priceChannel) || "Base sale price",
+  },
   {
     key: "points",
     header: "Loyalty",

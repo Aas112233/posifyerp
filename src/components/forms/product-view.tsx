@@ -28,12 +28,14 @@ import type { TableColumn } from "@/components/shared/repeating-table-field";
 import { SectionIntro } from "@/components/forms/product-section";
 import {
   PRODUCT_TABS,
-  channelColumns,
+  channelColumnsFor,
   defaultsFor,
-  taxCategories,
+  priceColumnsFor,
   thresholdColumns,
   unitColumns,
 } from "@/components/forms/product-fields";
+import { allChannels } from "@/lib/data/pricing";
+import { vatById } from "@/lib/data/vat";
 import type { Product } from "@/types";
 import { cn, formatCurrency } from "@/lib/utils";
 
@@ -43,8 +45,37 @@ function formatCell(col: TableColumn, value: unknown): string {
     if (col.format === "percent") return `${value}%`;
     return String(value);
   }
+  // A unit's extra barcodes are a list, and the view has to show all of them:
+  // whichever one a customer brings in has to be recognisable here.
+  if (Array.isArray(value)) {
+    const codes = value.map((item) => String(item).trim()).filter((item) => item !== "");
+    return codes.length > 0 ? codes.join(" · ") : "—";
+  }
+  // A price-matrix cell is the price and the list's own percentage together. No
+  // price is "not priced on this list", which is not the same as free.
+  if (value && typeof value === "object") {
+    const cell = value as { price?: number; discount?: number };
+    const price = Number(cell.price) || 0;
+    if (price <= 0) return "—";
+    const discount = Number(cell.discount) || 0;
+    return discount > 0 ? `${formatCurrency(price)} · −${discount}%` : formatCurrency(price);
+  }
   const text = typeof value === "string" ? value.trim() : "";
   return text === "" ? "—" : text;
+}
+
+/**
+ * A column key is a field path — `price`, or `channels.WHOLESALE` on a unit row —
+ * so a cell is read the same way react-hook-form writes it, not by a flat lookup.
+ */
+function cellValue(row: object, key: string): unknown {
+  return key
+    .split(".")
+    .reduce<unknown>(
+      (acc, part) =>
+        acc && typeof acc === "object" ? (acc as Record<string, unknown>)[part] : undefined,
+      row,
+    );
 }
 
 function ReadOnlyTable({
@@ -87,7 +118,7 @@ function ReadOnlyTable({
             <TableRow key={i}>
               {columns.map((col) => (
                 <TableCell key={col.key} className="tabular-nums">
-                  {formatCell(col, (row as Record<string, unknown>)[col.key])}
+                  {formatCell(col, cellValue(row, col.key))}
                 </TableCell>
               ))}
             </TableRow>
@@ -120,8 +151,14 @@ export function ProductView({
   // defaultsFor also back-fills the tables from flat fields, so catalog rows
   // that predate the tabs still show their real numbers here.
   const model = defaultsFor(product);
-  const taxLabel =
-    taxCategories.find((t) => t.value === model.taxCategory)?.label ?? model.taxCategory;
+  // Rates are read off the shared VAT types; the stored category/rate echo is
+  // only the fallback for a product whose type row has been retired.
+  const saleVat = vatById(model.saleVatId);
+  const purchaseVat = vatById(model.purchaseVatId);
+  const vatText = (
+    vat: ReturnType<typeof vatById>,
+    fallback: string,
+  ) => (vat ? `${vat.name} · ${vat.rate}%` : fallback);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -168,18 +205,32 @@ export function ProductView({
 
           <TabsContent value="price" className="grid gap-4 pt-4">
             <SectionIntro tab="price" />
+            {/* The same matrix the form edits: one row per unit, the base sale
+                price and one column per list. Read-only here, as the whole view
+                is — the number is edited on the form's Price channel tab. A
+                retired list the product is still priced on keeps its column, so
+                a price nobody can see cannot be a price nobody can clear. */}
             <ReadOnlyTable
-              columns={channelColumns}
+              columns={priceColumnsFor(
+                channelColumnsFor(
+                  allChannels(),
+                  (product.priceChannels ?? []).map((entry) => entry.channelCode),
+                ),
+                { shelfReadOnly: true },
+              )}
               rows={model.productUnits}
-              emptyHint="No price channels recorded."
+              emptyHint="No units recorded."
             />
           </TabsContent>
 
           <TabsContent value="tax" className="grid gap-4 pt-4">
             <SectionIntro tab="tax" />
             <div className="grid grid-cols-2 gap-4">
-              <Meta label="Tax category" value={taxLabel} />
-              <Meta label="Tax rate" value={`${model.taxRate}%`} />
+              <Meta
+                label="VAT on sales"
+                value={vatText(saleVat, `${product.tax?.category ?? "—"} · ${product.tax?.rate ?? 0}%`)}
+              />
+              <Meta label="VAT on purchases" value={vatText(purchaseVat, "—")} />
               <Meta label="Prices include tax" value={model.taxInclusive ? "Yes" : "No"} />
               <Meta label="Tax exempt" value={model.taxExempt ? "Yes" : "No"} />
             </div>

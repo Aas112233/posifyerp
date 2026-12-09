@@ -17,12 +17,80 @@ export function setActiveCurrency(code: string) {
   activeCurrency = code;
 }
 
+/**
+ * Master decimal places, same module-variable pattern as the currency: the
+ * app settings row owns them, Settings → General pushes them here through
+ * app-settings setters, and every formatter/rounding call reads them at call
+ * time. Defaults match what the app did before the setting existed — money 2,
+ * quantity 3 — so no stored figure changes meaning on first load.
+ */
+let moneyDecimals = 2;
+let quantityDecimals = 3;
+
+export function getMoneyDecimals() {
+  return moneyDecimals;
+}
+
+export function getQuantityDecimals() {
+  return quantityDecimals;
+}
+
+export function setActiveDecimals(next: { money?: number; quantity?: number }) {
+  if (next.money !== undefined) moneyDecimals = next.money;
+  if (next.quantity !== undefined) quantityDecimals = next.quantity;
+}
+
+const pow10 = (digits: number) => Math.pow(10, digits);
+
+/** Round at the money boundary the master declares. Never for accumulation. */
+export function roundMoney(value: number) {
+  const p = pow10(moneyDecimals);
+  return Math.round((value + Number.EPSILON) * p) / p;
+}
+
+/** Round at the quantity boundary the master declares. */
+export function roundQty(value: number) {
+  const p = pow10(quantityDecimals);
+  return Math.round((value + Number.EPSILON) * p) / p;
+}
+
+/**
+ * The symbol of the active currency — "$", "£", "R$". For the tight places where a
+ * currency code would not fit: the unit shown inside a money input. Falls back to
+ * the code itself when the locale has no symbol for it, which is still clearer than
+ * an empty box. Read at call time, like every other formatter here, so a change on
+ * Settings → General reaches it without a reload.
+ */
+export function currencySymbol(currency = getActiveCurrency()): string {
+  try {
+    const parts = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      maximumFractionDigits: 0,
+    }).formatToParts(0);
+    return parts.find((part) => part.type === "currency")?.value?.trim() || currency;
+  } catch {
+    // A code this machine does not know. Better a bare "ETB" than a form that
+    // will not render at all.
+    return currency;
+  }
+}
+
 export function formatCurrency(amount: number, currency = getActiveCurrency()) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
-    maximumFractionDigits: 2,
+    minimumFractionDigits: moneyDecimals,
+    maximumFractionDigits: moneyDecimals,
   }).format(amount);
+}
+
+/** A bare quantity, shown with the master's quantity decimals. */
+export function formatQuantity(value: number) {
+  return new Intl.NumberFormat("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: quantityDecimals,
+  }).format(value);
 }
 
 export function formatCompact(amount: number, currency = getActiveCurrency()) {

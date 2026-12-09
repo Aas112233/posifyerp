@@ -23,9 +23,37 @@ export function stockStatus(onHand: number, reorderPoint: number): StockItem["st
   return onHand <= 0 ? "out" : onHand <= reorderPoint ? "low" : "in_stock";
 }
 
-/** The single stock row for a product at a branch — there is never a second. */
+/** The single stock row for a product at a branch — there is never a second.
+ * A product+branch index is kept lazily: one pass over the rows after each
+ * change, then O(1) per lookup, instead of a linear scan per posting/check. */
+let pairIndex: Map<string, string> | null = null;
+let productIndex: Map<string, StockItem[]> | null = null;
+stockStore.subscribe(() => {
+  pairIndex = null;
+  productIndex = null;
+});
+const pairKey = (productId: string, branchId: string) => `${productId}|${branchId}`;
+
 export function stockRowOf(productId: string, branchId: string): StockItem | undefined {
-  return stockStore.get().find((s) => s.productId === productId && s.branchId === branchId);
+  if (!pairIndex) {
+    pairIndex = new Map();
+    for (const s of stockStore.get()) {
+      const key = pairKey(s.productId, s.branchId);
+      if (!pairIndex.has(key)) pairIndex.set(key, s.id); // first row wins, as find() did
+    }
+  }
+  const rowId = pairIndex.get(pairKey(productId, branchId));
+  return rowId ? stockStore.find(rowId) : undefined;
+}
+
+/** Every branch row for one product, without walking the whole stock table. */
+export function stockRowsOfProduct(productId: string): StockItem[] {
+  if (!productIndex) {
+    productIndex = new Map();
+    for (const s of stockStore.get())
+      productIndex.set(s.productId, [...(productIndex.get(s.productId) ?? []), s]);
+  }
+  return productIndex.get(productId) ?? [];
 }
 
 /**
@@ -43,9 +71,9 @@ export function stockRowOf(productId: string, branchId: string): StockItem | und
 export function postStock(productId: string, branchId: string, delta: number) {
   if (!Number.isFinite(delta)) throw new InventoryError("Stock change must be a finite number.");
 
-  const product = productsStore.get().find((p) => p.id === productId);
+  const product = productsStore.find(productId);
   if (!product) throw new InventoryError("That product no longer exists — nothing was posted.");
-  const branch = branchesStore.get().find((b) => b.id === branchId);
+  const branch = branchesStore.find(branchId);
   if (!branch) throw new InventoryError("That branch no longer exists — nothing was posted.");
 
   if (delta === 0) return;
@@ -68,7 +96,7 @@ export function postStock(productId: string, branchId: string, delta: number) {
     const projected = round3(existing.onHand + remaining);
     if (projected < 0) {
       throw new InventoryError(
-        `${product.name} only has ${existing.onHand} at ${branch.name}; removing ${-remaining} would go below zero.`,
+        `${product.name}: you asked to remove ${-remaining}, but only ${existing.onHand} are available at ${branch.name}.`,
       );
     }
     touch(existing, projected);
@@ -77,9 +105,8 @@ export function postStock(productId: string, branchId: string, delta: number) {
     // First debit at this branch. Cover it from the branches that actually
     // hold the product; the catalog may only "sell from fallback" when it is
     // genuinely untracked everywhere.
-    const holders = stockStore
-      .get()
-      .filter((s) => s.productId === productId && s.onHand > 0)
+    const holders = stockRowsOfProduct(productId)
+      .filter((s) => s.onHand > 0)
       .sort((a, b) => b.onHand - a.onHand);
     if (holders.length > 0) {
       for (const holder of holders) {
@@ -90,7 +117,7 @@ export function postStock(productId: string, branchId: string, delta: number) {
       }
       if (remaining < 0) {
         throw new InventoryError(
-          `${product.name} is short ${-remaining} across all branches; the move was rejected.`,
+          `${product.name}: you asked for ${-delta}, but only ${round3(-remaining)} more is left across all branches.`,
         );
       }
       stockStore.add({
@@ -107,7 +134,7 @@ export function postStock(productId: string, branchId: string, delta: number) {
       });
     } else if (round3(product.stock + delta) < 0) {
       throw new InventoryError(
-        `${product.name} only has ${product.stock} in total; selling ${-delta} would go below zero.`,
+        `${product.name}: you asked to sell ${-delta}, but only ${product.stock} is in stock.`,
       );
     } else {
       // Untracked everywhere: declare the whole book quantity at this branch,

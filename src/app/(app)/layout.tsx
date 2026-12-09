@@ -16,8 +16,9 @@ function HeaderFallback() {
 }
 
 export default function AppLayout({ children }: { children: React.ReactNode }) {
-  // The content tree is keyed on the currency: changing it in Settings remounts
-  // everything below, so every formatter re-reads the new value at once.
+  // The content tree is keyed on the display master (currency + decimal
+  // places): changing either in Settings remounts everything below, so every
+  // formatter re-reads the new value at once.
   const [settings] = useCollection(appSettingsStore);
 
   return (
@@ -37,7 +38,10 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
       <Suspense fallback={<SidebarFallback />}>
         <AppSidebar />
       </Suspense>
-      <SidebarInset key={settings.currency} className="min-h-svh">
+      <SidebarInset
+        key={`${settings.currency}-${settings.moneyDecimals ?? 2}-${settings.quantityDecimals ?? 3}`}
+        className="min-h-svh"
+      >
         <Suspense fallback={<HeaderFallback />}>
           <SiteHeader />
         </Suspense>

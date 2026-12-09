@@ -8,8 +8,13 @@
 export const DIALOG_SIZES = {
   /** One column of fields — the usual record form (was sm:max-w-lg). */
   default: "sm:max-w-[min(100%_-_2rem,44rem)]",
-  /** A document with repeating lines: quotations, purchase orders, invoices. */
-  document: "sm:max-w-[min(100%_-_2rem,72rem)]",
+  /**
+   * A document with repeating lines: quotations, purchase orders, invoices.
+   * The line grid carries ten real columns (unit, net/incl price pair, last
+   * cost, discount, on-hand) — anything narrower squeezes the product name
+   * back into illegibility.
+   */
+  document: "sm:max-w-[min(100%_-_2rem,88rem)]",
   /** A grid-heavy form: product units, price channels, thresholds. */
   grid: "sm:max-w-[min(100%_-_2rem,78rem)]",
 } as const;
