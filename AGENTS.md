@@ -15,3 +15,191 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
 
 <!-- END:nextjs-agent-upgrade -->
+
+# Posify ERP — how to work here
+
+## What this software is
+
+A multi-branch retail ERP with a point of sale bolted onto it: catalog, stock, purchasing,
+production, banking, accounting, HR, marketing, stored value and loyalty. It is the system a
+shop closes its day against.
+
+Three consequences every agent must accept before touching code:
+
+1. **The numbers are legal documents.** A receipt total, a drawer count, a VAT figure and a
+   customer's balance are what a shop owner signs, what an auditor samples and what the tax
+   authority compares against its own records. A wrong total is not a display bug.
+2. **The user is standing at a counter with a queue.** A till that is confusing, slow, or that
+   loses a sale when the network hiccups, costs that shop money while they watch it happen.
+3. **This is not a demo-sized dataset forever.** Assume two years of trading: ~650k sales,
+   ~2.5M sale lines, 5–10M stock movements, tens of millions of ledger and audit rows. Any
+   code path that is only correct or only fast on 40 rows is wrong.
+
+The bar for "finished" here is: **money is never wrong, never lost, never double-counted; no
+operation loads a whole table; and nothing is claimed that was not proven.**
+
+## The part that is not negotiable
+
+- **Read before you write.** Forty screens already share `DataTablePage`, `FormDialog`,
+  `shared/form-field`, `StatusBadge`, `relations.ts`, `documents.ts`, `lib/data/store`. Look for
+  the existing helper before inventing a second one. Writing a fresh table or a fresh dialog
+  when one exists is the most common way an agent makes this codebase worse.
+- **One source of truth per fact.** A card balance, a stock level, a customer's spend, a
+  receipt number: exactly one place decides it. If you add a second representation, you owe a
+  reason and a reconciliation.
+- **Comments explain *why*, never *what*.** The house style is a short paragraph naming the
+  consequence the code is preventing. Do not add `// sets the balance`. Do add why a void is
+  never a delete.
+- **Small diffs.** A feature is not a refactor. Do not reformat, rename or re-order code you
+  were not asked to touch — the repo is CRLF and unrelated churn makes review impossible.
+- **Prove it, or say you have not.** Run the checks in *Verification* and quote the result.
+  Never write "tested", "works", "fixed" or "should be fine" without a command output or a
+  described manual run. Partial verification is stated as partial.
+- **Never invent what you can look up.** Dependencies: `package.json`. Columns and enums:
+  `db/schema.sql`. Next.js 16 behaviour: `node_modules/next/dist/docs/`. Component props: the
+  component file. A guessed API is a defect with extra steps.
+- **Do not add a dependency to save 30 lines.** Every one is yours to maintain forever.
+
+## Domain rules — money
+
+These are the rules that make this accounting software rather than a form over a table.
+
+- **Money is `numeric`, never float.** `numeric(14,2)` in the schema; in TypeScript, round at
+  the boundary with the local `round2` idiom and never accumulate unrounded values.
+- **A balance that a customer can spend is a ledger, not a field.** Append-only entries
+  recording amount, reason, actor, time and the balance left behind. `balance` may be a
+  materialised column (see `gift_cards.balance`, `CHECK (balance >= 0)`) but it must be written
+  by the same transaction that writes the entry — and a derived-vs-stored drift check must exist.
+- **Validate everything before the first write.** `assertSaleStock` and `assertTenders` show the
+  pattern: a rejected sale must leave no row, no receipt number, no half-moved ledger.
+- **One business event = one transaction.** Sale: row, lines, stock, movements, drawer, ledger
+  entries, audit. Never split these across a screen's separate calls.
+- **Void is not delete.** The row keeps its number and gains who reversed it and why. Stock goes
+  back, the drawer moves only while that shift is open, each tender returns to where it came
+  from, and loyalty is reversed in both directions.
+- **A gift card sale is a liability, not revenue.** Revenue arrives when it is spent. Points are
+  the same class of promise. Do not let a convenience query imply otherwise.
+- **Only cash-kind tenders touch the drawer.** Stored value was paid for when the card was sold;
+  points were never money. Counting either again breaks the shift, silently.
+- **Refunds go back the way they came.** Card purchase → refund to the card, not cash out of the till.
+- **Rounding is real money.** Cash rounding moves the total; keep the delta so a drawer count
+  reconciles against a receipt that deliberately does not add up to the penny.
+- **Tax has two shapes.** `taxInclusive` carves the tax back out of the net; exclusive adds it
+  on. Prices on the paper must equal prices on the shelf either way.
+- **References use ids, and keep the human string for the paper.** `customerId` + `customerName`,
+  `terminalId` + `branchName`. Two customers can share a name; loyalty and dues must not be
+  attributed by string matching.
+- **Anything that can move money needs a name and a time attached to it**, including the manual
+  corrections. A balance shift with no actor is indistinguishable from theft.
+- **Idempotency before retries.** Any write a client may retry needs a key; a timed-out sale
+  that lands twice is two sales, two stock deductions and two drawer entries.
+
+## Data layer: honest current state
+
+There is no backend yet. Domain state lives in `createCollection()` arrays seeded from
+`src/lib/data/mock.ts`, and `src/lib/data/store.ts` is the documented swap point ("when the
+backend lands, `add()` becomes an API call + refetch"). `db/schema.sql` is the Postgres design
+this UI is rehearsing against — treat it as the contract, and update it in the same change as
+any field you add to a domain type.
+
+Therefore every new list must be written so it survives the move:
+
+- reads behind a function (`balanceOf(id)`), not `.get().filter(...)` sprinkled in components;
+- ids and codes, not display strings, as the join key;
+- derived values that could get expensive are documented as such;
+- a list's cost must not be "the number of rows in the store".
+
+## Scale rules — read before adding a list, a report or an aggregation
+
+- **No path may load a table.** Every read is bounded by something an index can serve.
+- **Bounded reads mean `LIMIT` at the source.** Page with a keyset cursor
+  (`WHERE (created_at, id) < (:c) ORDER BY created_at DESC, id DESC LIMIT n+1`), not `OFFSET`,
+  which is the server-side twin of `.slice()`.
+- **Search, sort and filters belong where the rows are** once the data is server-side. A search
+  box that filters only the loaded page is broken, not merely slow.
+- **Never `SUM`/`COUNT` over full history in a request path.** Maintain on write; roll up daily
+  (`sales_daily`, `stock_daily`, `loyalty_daily`, …) and have reports read the rollups.
+- **Reports never read transactional tables.** CSV export is the one legitimate "all rows" case
+  and it is an async job with progress, not a JSON endpoint.
+- **Check the indexes before proposing a query.** Several hot tables are missing them — e.g.
+  `sale_items` has no index at all, so a per-product report over 2.5M lines has nothing to walk.
+- **A "page" of data has a contract**: `{ rows, total, page, pageSize }`, or
+  `{ rows, nextCursor }` where a `COUNT(*)` is not worth paying for. Small reference tables
+  (units, branches, payment types, warehouses) may legitimately paginate in the client;
+  transactional tables may not.
+- **Cache catalog and aggregate reads. Never cache balances or drawer state.**
+- Retention is a partition drop, not a bulk `DELETE`. Append-only volume (stock movements,
+  audit, cash movements, activity log) is what will hurt first.
+
+## UI conventions
+
+- Tables: `components/shared/data-table-page.tsx` — tabs, `rowActions`, `summary`, `toolbarExtra`,
+  `getUsages`. **Do not pass `collection` for a row that represents money**: that offers Edit and
+  Delete, and a delete that erases an owed balance is never acceptable. Freeze/void/adjust instead.
+- Forms: `FormDialog` + zod + `shared/form-field` (`TextInput`, `TextAreaInput`, `SelectInput`,
+  `SwitchInput`), sizes from `shared/dialog-sizes`. One form serves both create and edit via
+  `EditableFormProps`, `collection` and `toRecord`.
+- Any new screen needs an entry in `src/config/navigation.ts`, and a look at
+  `src/lib/data/relations.ts` so deleting a referenced row is blocked with a real message.
+- Outcomes go through `sonner` toasts; a failed operation must say why in the shopper's words.
+- Do not read the clock or URL during render of a client page — it breaks prerendering. Use
+  `dueDateFrom()` for default dates, and keep `usePathname()`/`useParams()` consumers behind a
+  `Suspense` boundary (`app/(app)/layout.tsx` shows the pattern and the reason).
+- Printing is a real surface: `/print/[id]` renders one `[data-print-sheet]` sized by
+  `--print-width` through a named `@page`, and document content is stored at issue time so a
+  later price or policy change cannot rewrite paper that already left the counter.
+
+## Verification
+
+No test runner is configured — `npm run` only offers `dev`, `build`, `lint`, `start`. Do not
+claim tests exist or were run.
+
+```powershell
+npm run lint       # npx eslint <touched paths> is fine; the whole tree may be dirty from others
+npx tsc --noEmit --incremental false -p tsconfig.json
+npm run build      # the real gate: compiles, prerenders and type-checks
+```
+
+- `npx tsc --noEmit` **can report success while the tree is broken**: `tsconfig.json` sets
+  `incremental: true` and `tsconfig.tsbuildinfo` replays stale diagnostics. Delete that file or
+  pass `--incremental false` whenever a clean answer matters.
+- `tsconfig.json` also includes `.next-verify/types/**`. `TS6053: File ... not found` from those
+  paths means another build is mid-flight, not that your code is broken.
+- Expect other work in the tree. Errors in files you never opened are not yours to fix silently:
+  say which errors are yours, which are pre-existing, and stop there.
+- If you changed a money path, walk it by hand at least once: sell, redeem, void, then check both
+  ledgers and the drawer. Say that you did, or that you did not.
+- Adding a real test runner is welcome and should be proposed as its own change, not smuggled in.
+
+## Environment
+
+Windows with PowerShell — no bash, no `&&`, use `;`, and Windows paths. Source files are CRLF.
+`node_modules` is installed; run tools from the repo root.
+
+## Git
+
+- Several agents may be in this repo at once. **Never `git add -A` or `git add .`** — stage the
+  exact paths you authored. If a file changed under you, re-read it before editing again.
+- Never commit a file you did not write. If you must preserve someone else's in-flight work first,
+  put it in its own clearly-labelled snapshot commit and say so.
+- `.workbuddy-ai/` is another agent's memory directory: never stage or commit it.
+- Conventional commit subjects, and a body that explains *why*. The body is what the next agent
+  reads at 1am when the drawer does not balance.
+- Do not rebase, force-push or rewrite commits that exist on `origin`. `main` is shared.
+- Feature branches off `main`; keep a merge (not a squash) when integrating `origin/main` so the
+  other side's history survives.
+
+## Definition of done
+
+- [ ] `npm run build` green, or the remaining failures are named and shown to be not mine
+- [ ] eslint clean on every file I touched
+- [ ] money touched? both ledgers and the drawer reconcile after sell **and** after void
+- [ ] no new code path whose cost is proportional to total rows
+- [ ] schema, navigation and relations updated where the change reaches them
+- [ ] comments carry the *why*, in house style, for every non-obvious rule
+- [ ] the claim about what works is backed by a command output or a described manual run
+- [ ] nothing staged that I did not author
+
+If a shortcut is tempting because the data is mock data right now, do the honest version anyway:
+this codebase is being built to hold a shop's books, and it will be judged by the day it stops
+being small.
