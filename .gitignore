@@ -40,3 +40,68 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# ---------------------------------------------------------------------------
+# Project rules. This repo is worked on by more than one coding agent at a
+# time, and each of them drops working files next to the source while it goes.
+# None of that is the product, and a commit that swallows one of them takes
+# real work to unpick afterwards — so it is ignored here rather than policed
+# at every `git add`.
+#
+# AGENTS.md is the deliberate exception: it is instructions for the agents and
+# it is tracked on purpose.
+# ---------------------------------------------------------------------------
+
+# an agent's private memory / scratch state, in whatever folder it uses
+.workbuddy-ai/
+.agent-memory/
+.aider*
+.claude/
+.cursor/
+
+# scratch directories agents create for generated output, screenshots and
+# DOM/accessibility dumps. Anchored at the repo root so a real route folder
+# with one of these names is never affected.
+/tmp/
+/.tmp/
+/scratch/
+/outputs/
+/screenshots/
+/snapshots/
+/dumps/
+
+# one-off dumps these tools have left in the root (an accessibility tree saved
+# after a browser check, most often)
+after.yaml
+before.yaml
+
+# tool caches that land in the repo root
+/cache/
+
+# browser and end-to-end verification leftovers
+/playwright-report/
+/test-results/
+/playwright/.auth/
+
+# editor and OS noise
+.idea/
+*.swp
+*.swo
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# logs
+*.log
+/logs/
+
+# secrets, beyond the .env* and *.pem above. A signing key has no business
+# being in a UI repo; if one is ever needed it belongs in a secret store.
+*.p12
+*.pfx
+*.key
+
+# an example env file is documentation, not a secret — it stays committable
+# even though `.env*` above hides every real one
+!.env.example
+!.env.sample
