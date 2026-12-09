@@ -1,16 +1,41 @@
 "use client";
 
 import { z } from "zod";
+import { toast } from "sonner";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import {
   customerGroupsStore,
   segmentsStore,
   followUpsStore,
-  giftCardsStore,
   customersStore,
 } from "@/lib/data/collections";
-import type { CustomerGroupRow, SegmentRow, FollowUpRow, GiftCardRow } from "@/types";
+import {
+  adjustGiftCard,
+  balanceOf,
+  effectiveStatus,
+  giftCardStore,
+  issueGiftCard,
+  reloadGiftCard,
+  transferGiftCard,
+  voidGiftCard,
+} from "@/lib/data/gift-cards";
+import type { CustomerGroupRow, SegmentRow, FollowUpRow } from "@/types";
+
+/**
+ * The card picker every money movement shares. A code is what a cashier has in
+ * front of them, so the label leads with it; the balance and expiry follow
+ * because choosing the wrong card spends somebody else's money.
+ */
+function cardChoices(includeFrozen = false) {
+  return giftCardStore
+    .get()
+    .filter((c) => (includeFrozen ? c.status !== "voided" : effectiveStatus(c) === "active"))
+    .map((c) => ({
+      value: c.id,
+      label: `${c.code} · ${c.customerName} · ${balanceOf(c.id).toFixed(2)}${effectiveStatus(c) === "active" ? "" : ` (${effectiveStatus(c)})`}`,
+    }));
+}
 
 const segmentFields = ["visits", "totalSpent", "due", "loyaltyPoints"] as const;
 const segmentOps = [">=", ">", "=", "<", "<="] as const;
@@ -134,42 +159,185 @@ export function FollowUpForm() {
   );
 }
 
-export function GiftCardForm(props: EditableFormProps<GiftCardRow> = {}) {
+/**
+ * Everything a card can be made to do, as a form per movement rather than one
+ * editable row. There is deliberately no "edit balance" anywhere below: the only
+ * way a balance changes is an entry that says who moved it, by how much and why.
+ */
+export function GiftCardForm() {
   return (
     <FormDialog
       trigger="Issue gift card"
       title="Issue a gift card"
-      description="Stored-value card redeemable at the till."
+      description="Money comes in today; the shop earns it when the card is spent."
       submitLabel="Issue card"
-      collection={giftCardsStore}
-      // The card number and its state are set when it is issued; editing changes
-      // only the holder and the balance.
-      toRecord={(values) => ({ issuedTo: values.issuedTo, balance: values.balance })}
-      {...props}
       schema={z.object({
-        issuedTo: z.string().min(2, "Name the holder"),
-        balance: z.coerce.number().positive("Initial balance required"),
+        customerId: z.string().default(""),
+        amount: z.coerce.number().positive("Enter the amount loaded onto the card"),
+        validForDays: z.coerce.number().min(0).default(0),
+        canReload: z.enum(["yes", "no"]).default("yes"),
+        note: z.string().default(""),
       })}
-      defaultValues={{}}
+      defaultValues={{ customerId: "", amount: 0, validForDays: 0, canReload: "yes", note: "" }}
       onSubmit={(values) => {
-        giftCardsStore.add({
-          code: `GC-8842-${String(1004 + giftCardsStore.get().length)}`,
-          balance: values.balance,
-          issuedTo: values.issuedTo,
-          status: "active",
-        } as GiftCardRow);
+        const result = issueGiftCard({
+          amount: values.amount,
+          actor: "Back office",
+          customerId: values.customerId || null,
+          validForDays: values.validForDays || null,
+          canReload: values.canReload === "yes",
+          note: values.note.trim() || undefined,
+        });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        toast.success(`${result.card.code} issued with ${values.amount.toFixed(2)} on it.`);
       }}
     >
       {({ control }) => (
         <>
           <SelectInput
             control={control}
-            name="issuedTo"
-            label="Issued to"
-            required
-            items={customersStore.get().map((c) => ({ value: c.name, label: c.name }))}
+            name="customerId"
+            label="Holder"
+            items={[{ value: "", label: "Walk-in (no customer)" }, ...customersStore.get().map((c) => ({ value: c.id, label: c.name }))]}
           />
-          <TextInput control={control} name="balance" label="Initial balance" type="number" step="0.01" required />
+          <TextInput control={control} name="amount" label="Amount loaded" type="number" step="0.01" required />
+          <TextInput control={control} name="validForDays" label="Valid for (days)" type="number" description="0 means the card never expires." />
+          <SelectInput
+            control={control}
+            name="canReload"
+            label="Can be topped up later"
+            items={[{ value: "yes", label: "Yes" }, { value: "no", label: "No — one use only" }]}
+          />
+          <TextInput control={control} name="note" label="Note" placeholder="e.g. Corporate gift, invoice 1180" />
+        </>
+      )}
+    </FormDialog>
+  );
+}
+
+export function ReloadGiftCardForm() {
+  return (
+    <FormDialog
+      trigger="Top up card"
+      title="Add money to a gift card"
+      description="A reload is a new entry, not an edit of the old one."
+      submitLabel="Add money"
+      schema={z.object({
+        cardId: z.string().min(1, "Pick a card"),
+        amount: z.coerce.number().positive("Enter the amount to add"),
+      })}
+      defaultValues={{ cardId: "", amount: 0 }}
+      onSubmit={(values) => {
+        const result = reloadGiftCard({ cardId: values.cardId, amount: values.amount, actor: "Back office" });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        toast.success(`Balance is now ${result.balance.toFixed(2)}.`);
+      }}
+    >
+      {({ control }) => (
+        <>
+          <SelectInput control={control} name="cardId" label="Card" required items={cardChoices()} />
+          <TextInput control={control} name="amount" label="Amount to add" type="number" step="0.01" required />
+        </>
+      )}
+    </FormDialog>
+  );
+}
+
+export function AdjustGiftCardForm() {
+  return (
+    <FormDialog
+      trigger="Adjust balance"
+      title="Adjust a card balance"
+      description="For a correction only the ledger cannot make. The reason is required."
+      submitLabel="Apply adjustment"
+      schema={z.object({
+        cardId: z.string().min(1, "Pick a card"),
+        amount: z.coerce.number().refine((v) => v !== 0, "Enter a plus or minus amount"),
+        note: z.string().min(3, "Say why"),
+      })}
+      defaultValues={{ cardId: "", amount: 0, note: "" }}
+      onSubmit={(values) => {
+        const result = adjustGiftCard({ cardId: values.cardId, amount: values.amount, actor: "Back office", note: values.note });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        toast.success(`Balance adjusted to ${result.balance.toFixed(2)}.`);
+      }}
+    >
+      {({ control }) => (
+        <>
+          <SelectInput control={control} name="cardId" label="Card" required items={cardChoices(true)} />
+          <TextInput control={control} name="amount" label="Amount (+/-)" type="number" step="0.01" required />
+          <TextInput control={control} name="note" label="Reason" required placeholder="e.g. Till took the money twice" />
+        </>
+      )}
+    </FormDialog>
+  );
+}
+
+export function TransferGiftCardForm() {
+  return (
+    <FormDialog
+      trigger="Transfer card"
+      title="Move a balance to another card"
+      description="For cracked plastic, or one customer holding two half-used cards."
+      submitLabel="Transfer balance"
+      schema={z.object({
+        fromId: z.string().min(1, "Pick the card to empty"),
+        toId: z.string().min(1, "Pick the card to fill"),
+      })}
+      defaultValues={{ fromId: "", toId: "" }}
+      onSubmit={(values) => {
+        const result = transferGiftCard({ fromId: values.fromId, toId: values.toId, actor: "Back office" });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        toast.success(`${result.amount.toFixed(2)} moved. The source card is now voided.`);
+      }}
+    >
+      {({ control }) => (
+        <>
+          <SelectInput control={control} name="fromId" label="From card" required items={cardChoices()} />
+          <SelectInput control={control} name="toId" label="To card" required items={cardChoices()} />
+        </>
+      )}
+    </FormDialog>
+  );
+}
+
+export function VoidGiftCardForm() {
+  return (
+    <FormDialog
+      trigger="Void card"
+      title="Void a gift card"
+      description="Permanent. The ledger stays, so the money that bought it is still accounted for."
+      submitLabel="Void card"
+      schema={z.object({
+        cardId: z.string().min(1, "Pick a card"),
+        reason: z.string().min(3, "A void needs a reason"),
+      })}
+      defaultValues={{ cardId: "", reason: "" }}
+      onSubmit={(values) => {
+        const result = voidGiftCard({ cardId: values.cardId, actor: "Back office", reason: values.reason });
+        if (!result.ok) {
+          toast.error(result.error);
+          return;
+        }
+        toast.success(`${result.card.code} is voided.`);
+      }}
+    >
+      {({ control }) => (
+        <>
+          <SelectInput control={control} name="cardId" label="Card" required items={cardChoices(true)} />
+          <TextInput control={control} name="reason" label="Reason" required placeholder="e.g. Reported stolen" />
         </>
       )}
     </FormDialog>
