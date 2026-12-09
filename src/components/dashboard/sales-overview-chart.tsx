@@ -251,9 +251,6 @@ export function SalesOverviewChart({ snapshot }: { snapshot: DashboardSnapshot }
               toggle(key);
             }}
           />
-          <span className="text-[11px] text-muted-foreground">
-            Click a legend item to show or hide that series
-          </span>
         </div>
       </PanelBody>
     </Panel>

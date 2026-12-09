@@ -12,7 +12,7 @@ import {
   CircleCheckIcon,
   InfoIcon,
 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
@@ -131,9 +131,9 @@ export function SiteHeader() {
 
           <ThemeToggle />
 
-          <Button size="sm" className="hidden sm:inline-flex" render={<Link href="/pos" />}>
+          <Link href="/pos" className={cn(buttonVariants({ size: "sm" }), "hidden sm:inline-flex")}>
             New sale
-          </Button>
+          </Link>
         </div>
       </div>
 

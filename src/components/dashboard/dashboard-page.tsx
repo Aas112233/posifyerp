@@ -7,12 +7,10 @@ import {
   ChevronRightIcon,
   DownloadIcon,
   FileWarningIcon,
-  StoreIcon,
   TriangleAlertIcon,
   VaultIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { KpiCards } from "@/components/dashboard/kpi-cards";
 import { SalesOverviewChart } from "@/components/dashboard/sales-overview-chart";
@@ -39,10 +37,16 @@ import {
 } from "@/lib/data/dashboard-analytics";
 import { cn, formatCurrency } from "@/lib/utils";
 
-function greetingFor(hour: number) {
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
+function periodLabel(firstIso?: string, lastIso?: string) {
+  if (!firstIso || !lastIso) return "";
+  const format = (iso: string, withYear: boolean) =>
+    new Date(`${iso}T00:00:00.000Z`).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      ...(withYear ? { year: "numeric" as const } : {}),
+      timeZone: "UTC",
+    });
+  return `${format(firstIso, false)} – ${format(lastIso, true)}`;
 }
 
 function exportSnapshot(snapshot: DashboardSnapshot) {
@@ -142,7 +146,7 @@ export function DashboardPage() {
   const [now, setNow] = React.useState<Date | null>(null);
 
   React.useEffect(() => {
-    // Defer the first tick so the greeting hydrates from the server markup first.
+    // Read the clock after mount so the server markup and first client render match.
     const first = window.setTimeout(() => setNow(new Date()), 0);
     const timer = window.setInterval(() => setNow(new Date()), 60_000);
     return () => {
@@ -153,10 +157,8 @@ export function DashboardPage() {
 
   const snapshot = React.useMemo(() => buildDashboardSnapshot(branch, range), [branch, range]);
 
-  const today = now
-    ? now.toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", year: "numeric" })
-    : "";
-  const updated = now ? now.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "…";
+  const periodText = periodLabel(snapshot.series[0]?.iso, snapshot.series[snapshot.series.length - 1]?.iso);
+  const updated = now ? now.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "";
 
   // Store-backed so a warehouse created on the Warehouses screen filters the
   // dashboard as well.
@@ -165,83 +167,62 @@ export function DashboardPage() {
 
   return (
     <div className="flex flex-col gap-4 pb-2">
-      {/* Hero header */}
-      <section className="relative overflow-hidden rounded-2xl border border-border/70 bg-card/70 px-4 py-4 shadow-[var(--shadow-card)] sm:px-5 sm:py-5">
-        <div aria-hidden className="pointer-events-none absolute inset-0 opacity-60 dashboard-canvas" />
-        <div className="relative flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 text-[10.5px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
-              <span className="relative flex size-1.5">
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-primary/60" />
-                <span className="relative inline-flex size-1.5 rounded-full bg-primary" />
-              </span>
-              Live overview
-            </div>
-            <h1 className="mt-1.5 text-[26px] leading-tight font-semibold tracking-tight sm:text-[30px]">
-              {now ? `${greetingFor(now.getHours())}, Demo` : "Welcome back, Demo"}
-            </h1>
-            <p className="mt-1 max-w-xl text-[13px] leading-relaxed text-muted-foreground">
-              {snapshot.branchLabel} is tracking at{" "}
-              <span className="font-medium text-foreground tnum">{snapshot.totals.attainment}% of target</span> for the{" "}
-              {snapshot.rangeLabel.toLowerCase()}, with {snapshot.totals.orders.toLocaleString("en-US")} orders and{" "}
-              <span className="font-medium text-foreground tnum">
-                {formatCurrency(snapshot.totals.aov)}
-              </span>{" "}
-              average basket.
-            </p>
-            <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted-foreground">
-              <Badge variant="success" className="h-5 px-1.5 text-[10px]">
-                <span className="mr-0.5 inline-block size-1.5 animate-pulse rounded-full bg-emerald-500" />
-                Live
-              </Badge>
-              <span>{today}</span>
-              <span aria-hidden>·</span>
-              <span>Updated {updated}</span>
-              <span aria-hidden>·</span>
-              <span>USD</span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Select
-              items={branchItems}
-              value={branch}
-              onValueChange={(value) => setBranch((value ?? "all") as BranchKey)}
-            >
-              <SelectTrigger size="sm" className="h-8 w-[148px] bg-card" aria-label="Filter by branch">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All branches</SelectItem>
-                {branches.map((item) => (
-                  <SelectItem key={item.id} value={item.id}>
-                    {item.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-
-            <SegmentedControl
-              ariaLabel="Choose reporting period"
-              options={ranges.map((item) => ({ value: item.key, label: item.short, hint: item.label }))}
-              value={range}
-              onChange={setRange}
-              size="md"
-              className="h-8"
-            />
-
-            <Button variant="outline" size="sm" className="h-8 bg-card" onClick={() => exportSnapshot(snapshot)}>
-              <DownloadIcon className="size-3.5" aria-hidden />
-              Export
-            </Button>
-
-            <Button size="sm" className="h-8" render={<Link href="/pos" />}>
-              <StoreIcon className="size-3.5" aria-hidden />
-              Open POS
-            </Button>
-          </div>
+      {/* Page header — scope and controls only */}
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="text-[19px] leading-tight font-semibold tracking-tight">Dashboard</h1>
+          <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-muted-foreground">
+            <span>{snapshot.branchLabel}</span>
+            <span aria-hidden>·</span>
+            <span className="tnum">{periodText}</span>
+            {now ? (
+              <>
+                <span aria-hidden>·</span>
+                <span>updated {updated}</span>
+              </>
+            ) : null}
+          </p>
         </div>
-      </section>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            items={branchItems}
+            value={branch}
+            onValueChange={(value) => setBranch((value ?? "all") as BranchKey)}
+          >
+            <SelectTrigger size="sm" className="h-8 w-[148px]" aria-label="Filter by branch">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All branches</SelectItem>
+              {branches.map((item) => (
+                <SelectItem key={item.id} value={item.id}>
+                  {item.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <SegmentedControl
+            ariaLabel="Choose reporting period"
+            options={ranges.map((item) => ({ value: item.key, label: item.short, hint: item.label }))}
+            value={range}
+            onChange={setRange}
+            size="md"
+            className="h-8"
+          />
+
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8"
+            onClick={() => exportSnapshot(snapshot)}
+            title="Download the daily series for this view as CSV"
+          >
+            <DownloadIcon className="size-3.5" aria-hidden />
+            Export CSV
+          </Button>
+        </div>
+      </div>
 
       <PulseStrip snapshot={snapshot} />
 
