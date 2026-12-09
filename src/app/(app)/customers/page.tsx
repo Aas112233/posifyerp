@@ -4,14 +4,22 @@ import { DataTablePage, type Column } from "@/components/shared/data-table-page"
 import { CustomerForm } from "@/components/forms/customer-form";
 import { customersStore } from "@/lib/data/collections";
 import { useCollection } from "@/lib/data/store";
-import { balanceOf, cardsOfCustomer, effectiveStatus } from "@/lib/data/gift-cards";
+import { balanceOf, cardsOfCustomer } from "@/lib/data/gift-cards";
 import type { Customer } from "@/types";
 import { formatCurrency } from "@/lib/utils";
 
-/** What this customer can spend at the till right now, on all their cards together. */
+/**
+ * Money sitting on this customer's cards.
+ *
+ * Deliberately judged on the stored status only. Whether a card is *expired* needs
+ * the clock, and this table's columns are built at module scope, where reading the
+ * date would bake one moment into the prerendered HTML — see hooks/use-clock.ts.
+ * The gift card register is the authority on what can actually be spent today; this
+ * column answers "how much of their money is in this shop".
+ */
 function cardMoney(customerId: string): number {
   return cardsOfCustomer(customerId)
-    .filter((card) => effectiveStatus(card) === "active")
+    .filter((card) => card.status === "active")
     .reduce((sum, card) => sum + balanceOf(card.id), 0);
 }
 

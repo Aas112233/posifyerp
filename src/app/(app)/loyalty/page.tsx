@@ -20,8 +20,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { SelectInput, SwitchInput, TextInput } from "@/components/shared/form-field";
 import { FormDialog } from "@/components/shared/form-dialog";
 import { customersStore } from "@/lib/data/collections";
-import { adjustPoints, expirePoints, expiringSoon, loyaltyLiability, loyaltySettingsStore, pointsBalanceOf, updateLoyaltySettings, valueOf } from "@/lib/data/loyalty";
+import {
+  adjustPoints,
+  expirePoints,
+  expiringSoon,
+  loyaltyLiability,
+  loyaltySettingsStore,
+  pointsBalanceOf,
+  updateLoyaltySettings,
+  valueOf,
+} from "@/lib/data/loyalty";
 import { useCollection } from "@/lib/data/store";
+import { useClock } from "@/hooks/use-clock";
 import { formatCurrency } from "@/lib/utils";
 
 const ROUNDING = [
@@ -89,7 +99,13 @@ export default function Page() {
     .map((c) => ({ ...c, points: pointsBalanceOf(c.id) }))
     .filter((c) => c.points > 0)
     .sort((a, b) => b.points - a.points);
-  const expiring = holders.reduce((sum, c) => sum + expiringSoon(c.id), 0);
+
+  // What is about to expire needs the clock, which a Client Component may not read
+  // during render (see hooks/use-clock.ts), so the figure lands one paint after
+  // mount. The ledger does not need its own subscription: every points movement also
+  // mirrors onto the customer row below, and this screen is already listening to that.
+  const now = useClock();
+  const expiring = now ? customers.reduce((sum, c) => sum + expiringSoon(c.id, 30, now), 0) : 0;
 
   return (
     <form className="flex flex-col gap-4" onSubmit={handleSubmit(onSubmit)}>

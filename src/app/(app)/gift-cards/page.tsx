@@ -29,6 +29,7 @@ import {
   txnsOf,
 } from "@/lib/data/gift-cards";
 import { useCollection } from "@/lib/data/store";
+import { useClock } from "@/hooks/use-clock";
 import type { GiftCard } from "@/types";
 import { formatCurrency } from "@/lib/utils";
 
@@ -43,7 +44,12 @@ const TABS = [
 
 const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString() : "never");
 
-const columns: Column<GiftCard>[] = [
+/**
+ * Built per render because expiry has to be judged against a clock the browser
+ * supplies; reading the date at module scope would bake one moment into the
+ * prerendered HTML. See hooks/use-clock.ts.
+ */
+const cardColumns = (now: Date | null): Column<GiftCard>[] => [
   {
     key: "code",
     header: "Card",
@@ -96,16 +102,18 @@ const columns: Column<GiftCard>[] = [
     key: "status",
     header: "Status",
     align: "right",
-    cell: (r) => <StatusBadge status={effectiveStatus(r)} />,
-    sortValue: (r) => effectiveStatus(r),
+    cell: (r) => <StatusBadge status={effectiveStatus(r, now)} />,
+    sortValue: (r) => effectiveStatus(r, now),
   },
 ];
 
 export default function Page() {
   const cards = useCollection(giftCardStore);
   const [tab, setTab] = React.useState<string>("all");
+  const now = useClock();
+  const columns = cardColumns(now);
 
-  const withStatus = cards.map((card) => ({ card, status: effectiveStatus(card) }));
+  const withStatus = cards.map((card) => ({ card, status: effectiveStatus(card, now) }));
   const rows = (tab === "all" ? withStatus : withStatus.filter((r) => r.status === tab)).map((r) => r.card);
 
   return (
@@ -126,7 +134,7 @@ export default function Page() {
         <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
           <div>
             <span className="text-muted-foreground">Owed on cards </span>
-            <span className="font-medium tabular-nums">{formatCurrency(giftCardLiability())}</span>
+            <span className="font-medium tabular-nums">{formatCurrency(giftCardLiability(now))}</span>
           </div>
           <div>
             <span className="text-muted-foreground">Cards </span>
@@ -148,7 +156,7 @@ export default function Page() {
         </div>
       }
       rowActions={(row) => {
-        const status = effectiveStatus(row);
+        const status = effectiveStatus(row, now);
         if (status === "voided") return [];
         if (row.status === "frozen") {
           return [

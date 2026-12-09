@@ -94,31 +94,43 @@ export function cardsOfCustomer(customerId: string): GiftCard[] {
   return giftCardStore.get().filter((c) => c.customerId === customerId);
 }
 
-/** The status the customer actually experiences, derived rather than remembered. */
-export function effectiveStatus(card: GiftCard, at: Date = new Date()): GiftCardStatus | "expired" | "exhausted" {
+/**
+ * The status the customer actually experiences, derived rather than remembered.
+ *
+ * `at: null` means "the clock is not available yet" — the first render of a Client
+ * Component (see hooks/use-clock.ts). Expiry is then left unjudged, which is why
+ * `expired` is never assumed from a null clock; a caller that must decide may only
+ * do so with a real time, as the spend path below always does.
+ */
+export function effectiveStatus(card: GiftCard, at: Date | null = new Date()): GiftCardStatus | "expired" | "exhausted" {
   if (card.status === "voided") return "voided";
   if (card.status === "frozen") return "frozen";
   if (card.status === "draft") return "draft";
-  if (card.expiresAt && new Date(card.expiresAt).getTime() <= at.getTime()) return "expired";
+  if (at && card.expiresAt && new Date(card.expiresAt).getTime() <= at.getTime()) return "expired";
   if (balanceOf(card.id) <= 0) return "exhausted";
   return "active";
 }
 
 /** What the till may spend right now: the balance, or nothing. */
-export function spendableOf(card: GiftCard, at: Date = new Date()): number {
+export function spendableOf(card: GiftCard, at: Date | null = new Date()): number {
   return effectiveStatus(card, at) === "active" ? balanceOf(card.id) : 0;
 }
 
-/** What the shop owes card holders in total — the gift card liability. */
-export function giftCardLiability(): number {
+/**
+ * What the shop owes card holders in total — the gift card liability. `at: null`
+ * counts an expired card's balance as still owed, so a screen that has not read the
+ * clock yet cannot understate the number; it corrects itself a paint later.
+ */
+export function giftCardLiability(at: Date | null = new Date()): number {
   return round2(
-    giftCardStore.get().reduce((sum, c) => sum + (effectiveStatus(c) === "voided" ? 0 : Math.max(0, balanceOf(c.id))), 0),
+    giftCardStore
+      .get()
+      .reduce((sum, c) => sum + (effectiveStatus(c, at) === "voided" ? 0 : Math.max(0, balanceOf(c.id))), 0),
   );
 }
 
 /** Cards a till could offer when several belong to the same customer. */
-export const redeemableCardsFor = (customerId: string) =>
-  cardsOfCustomer(customerId).filter((c) => spendableOf(c) > 0);
+export const redeemableCardsFor = (customerId: string) => cardsOfCustomer(customerId).filter((c) => spendableOf(c) > 0);
 
 // ---- Writing ----
 
