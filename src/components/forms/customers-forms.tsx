@@ -13,28 +13,36 @@ import {
 import {
   adjustGiftCard,
   balanceOf,
-  effectiveStatus,
   giftCardStore,
   issueGiftCard,
   reloadGiftCard,
   transferGiftCard,
   voidGiftCard,
 } from "@/lib/data/gift-cards";
-import type { CustomerGroupRow, SegmentRow, FollowUpRow } from "@/types";
+import type { CustomerGroupRow, SegmentRow, FollowUpRow, GiftCard } from "@/types";
 
 /**
- * The card picker every money movement shares. A code is what a cashier has in
- * front of them, so the label leads with it; the balance and expiry follow
- * because choosing the wrong card spends somebody else's money.
+ * The card picker every money movement shares. A code is what a cashier has in front
+ * of them, so the label leads with it, and the balance follows because choosing the
+ * wrong card spends somebody else's money.
+ *
+ * Deliberately clock-free. Expiry would be worth showing here, but judging it needs
+ * `new Date()`, this runs while a Client Component renders, and the build refuses a
+ * clock in the render path (blocking-prerender-current-time-client). So the label
+ * carries only what the stored row already knows — voided, frozen or empty — and an
+ * expired card stays selectable until the command itself refuses it, which
+ * `redeemGiftCard` and `assertTenders` do with the real date and a message that says
+ * when it expired. A picker that hides a card the shop can still legally refund is the
+ * worse trade.
  */
 function cardChoices(includeFrozen = false) {
+  const tagOf = (card: GiftCard) =>
+    card.status === "voided" ? " (voided)" : card.status === "frozen" ? " (frozen)" : balanceOf(card.id) <= 0 ? " (empty)" : "";
+
   return giftCardStore
     .get()
-    .filter((c) => (includeFrozen ? c.status !== "voided" : effectiveStatus(c) === "active"))
-    .map((c) => ({
-      value: c.id,
-      label: `${c.code} · ${c.customerName} · ${balanceOf(c.id).toFixed(2)}${effectiveStatus(c) === "active" ? "" : ` (${effectiveStatus(c)})`}`,
-    }));
+    .filter((c) => (includeFrozen ? c.status !== "voided" : c.status === "active"))
+    .map((c) => ({ value: c.id, label: `${c.code} · ${c.customerName} · ${balanceOf(c.id).toFixed(2)}${tagOf(c)}` }));
 }
 
 const segmentFields = ["visits", "totalSpent", "due", "loyaltyPoints"] as const;

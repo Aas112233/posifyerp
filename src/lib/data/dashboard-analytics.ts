@@ -77,6 +77,9 @@ function buildBranchHistory(branchId: string): DailyRecord[] {
     const returnRate = 0.011 + 0.007 * Math.abs(Math.sin(index * 0.8 + profile.seed));
 
     return {
+      // UTC on purpose: ANCHOR is a fixed UTC midnight and every date here is derived
+      // from it by whole days, so the iso string is identical on server and client.
+      // `localDay()` would make the history depend on the viewer's offset.
       iso: date.toISOString().slice(0, 10),
       weekday,
       sales,

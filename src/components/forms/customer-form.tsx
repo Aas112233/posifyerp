@@ -4,6 +4,7 @@ import { z } from "zod";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import { customersStore } from "@/lib/data/collections";
+import { localDay } from "@/lib/dates";
 import type { Customer } from "@/types";
 
 const customerSchema = z.object({
@@ -45,7 +46,10 @@ export function CustomerForm(props: EditableFormProps<Customer> = {}) {
           loyaltyPoints: 0,
           totalSpent: 0,
           visits: 0,
-          createdAt: new Date().toISOString().slice(0, 10),
+          // The day the shop took the customer on, in the shop's own calendar. The old
+          // `toISOString().slice(0, 10)` converted to UTC first and dated it yesterday
+          // for any hour before 03:00 local.
+          createdAt: localDay(),
         } as Omit<Customer, "id">);
       }}
     >

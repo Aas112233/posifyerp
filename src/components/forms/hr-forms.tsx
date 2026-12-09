@@ -4,6 +4,8 @@ import { z } from "zod";
 import type { Control, FieldValues, UseFormRegister } from "react-hook-form";
 import { FormDialog } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
+import { localDay } from "@/lib/dates";
+import { postingDayDefault } from "@/components/shared/posting-date";
 import {
   staffStore,
   rolesStore,
@@ -22,8 +24,13 @@ const branchItems = () => branchesStore.get().map((b) => ({ value: b.name, label
 const roleItems = () => rolesStore.get().map((r) => ({ value: r.name, label: r.name }));
 const staffItems = () => staffStore.get().map((s) => ({ value: s.name, label: s.name }));
 
+/**
+ * The day an HR record falls on, in the shop's own calendar. Was
+ * `new Date().toISOString().slice(0, 10)`, which converts to UTC first and therefore
+ * dated everything before 03:00 local as the previous day.
+ */
 function today() {
-  return new Date().toISOString().slice(0, 10);
+  return localDay();
 }
 
 export function StaffInviteForm({ trigger = "Invite staff" }: { trigger?: string }) {
@@ -256,23 +263,30 @@ export function ClaimForm() {
       description="Ask to be reimbursed for a business expense."
       submitLabel="Submit claim"
       schema={z.object({
+        date: z.string().min(1, "Say which day this was spent"),
         who: z.string().min(1, "Pick an employee"),
         title: z.string().min(2, "Describe the claim"),
         amount: z.coerce.number().positive("Amount required"),
       })}
-      defaultValues={{}}
+      // The date is asked for because a claim is reimbursed long after it is incurred:
+      // the taxi was Tuesday, the form is filled in Friday. `postingDayDefault()` is used
+      // for the starting value not because a claim posts to the ledger — it does not,
+      // the reimbursement does — but because a form default may not read the clock
+      // during a server render.
+      defaultValues={{ date: postingDayDefault() }}
       onSubmit={(values) => {
         claimsStore.add({
           who: values.who,
           title: values.title,
           amount: values.amount,
-          date: today(),
+          date: values.date,
           status: "pending",
         } as ClaimRow);
       }}
     >
       {({ control }) => (
         <>
+          <TextInput control={control} name="date" label="Spent on" type="date" required />
           <SelectInput control={control} name="who" label="Employee" required items={staffItems()} />
           <TextInput control={control} name="title" label="What for" required />
           <TextInput control={control} name="amount" label="Amount" type="number" step="0.01" required />
