@@ -322,9 +322,12 @@ export const supplierBills: SupplierBill[] = Array.from({ length: 10 }, (_, i) =
 });
 
 export const registers: Register[] = [
-  { id: "rg-1", name: "Register 1", branchId: "br-1", branchName: "Main Branch", status: "open", openedBy: "Demo Cashier", openedAt: new Date(Date.now() - 4.5 * 3600_000).toISOString(), float: 200, cashSales: 8430.5, expectedCash: 8630.5 },
+  // Each row is one shift. `terminalId` is what ties it to a counter; a till
+  // opens a new row per shift instead of reopening this one, so the count and
+  // variance below stay as they were left.
+  { id: "rg-1", terminalId: "pos-main", name: "Register 1", branchId: "br-1", branchName: "Main Branch", status: "open", openedBy: "Demo Cashier", openedAt: new Date(Date.now() - 4.5 * 3600_000).toISOString(), float: 200, cashSales: 8430.5, expectedCash: 8630.5 },
   { id: "rg-2", name: "Register 2", branchId: "br-1", branchName: "Main Branch", status: "open", openedBy: "Demo Owner", openedAt: new Date(Date.now() - 2 * 3600_000).toISOString(), float: 150, cashSales: 3210, expectedCash: 3360 },
-  { id: "rg-3", name: "Register 1", branchId: "br-2", branchName: "Mall", status: "closed", openedBy: "Sara Tesfaye", openedAt: new Date(Date.now() - 9 * 3600_000).toISOString(), float: 200, cashSales: 12480.25, expectedCash: 12680.25 },
+  { id: "rg-3", terminalId: "pos-mall", name: "Register 1", branchId: "br-2", branchName: "Mall", status: "closed", openedBy: "Sara Tesfaye", openedAt: new Date(Date.now() - 9 * 3600_000).toISOString(), float: 200, cashSales: 12480.25, expectedCash: 12680.25 },
 ];
 
 export const notifications: NotificationItem[] = [

@@ -107,8 +107,12 @@ export function Printable({ doc }: { doc: PrintDocument }) {
         <Line label="Subtotal" value={money(doc.subtotal)} />
         {doc.discount > 0 && <Line label="Discount" value={`-${money(doc.discount)}`} />}
         {flags.taxLines && (
-          <Line label={`${doc.taxLabel} ${doc.taxRate}%`} value={money(doc.tax)} />
+          <Line
+            label={`${doc.taxLabel} ${doc.taxRate}%${doc.taxInclusive ? " incl." : ""}`}
+            value={money(doc.tax)}
+          />
         )}
+        {Boolean(doc.rounding) && <Line label="Rounding" value={money(doc.rounding ?? 0)} />}
         <Line label="TOTAL" value={money(doc.total)} strong />
         <Line label={doc.method} value={money(doc.paid)} />
         {doc.change > 0 && <Line label="Change" value={money(doc.change)} />}
@@ -213,10 +217,16 @@ export function Printable({ doc }: { doc: PrintDocument }) {
           )}
           <div className="flex justify-between">
             <span>
-              {doc.taxLabel} ({doc.taxRate}%)
+              {doc.taxLabel} ({doc.taxRate}%{doc.taxInclusive ? ", included" : ""})
             </span>
             <span className="tabular-nums">{money(doc.tax)}</span>
           </div>
+          {Boolean(doc.rounding) && (
+            <div className="flex justify-between">
+              <span>Rounding</span>
+              <span className="tabular-nums">{money(doc.rounding ?? 0)}</span>
+            </div>
+          )}
           <div className="flex justify-between border-t border-black/20 pt-1 text-[13px] font-semibold">
             <span>Total</span>
             <span className="tabular-nums">{money(doc.total)}</span>

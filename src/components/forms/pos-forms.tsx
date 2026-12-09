@@ -1,17 +1,35 @@
 "use client";
 
-// The till form. One dialog for creating a counter and for editing it, grouped into
-// tabs because a till carries two different kinds of decision: what it prints, and
-// what the person behind it is allowed to do. Every control here is read by the till
-// itself (components/pos/pos-screen.tsx) — nothing on this form is decorative.
+// The till form. One dialog for creating a counter and for editing it, grouped
+// into tabs because a till carries three different kinds of decision: what it
+// prints, what the person behind it is allowed to do, and what it takes to
+// override those rules. Every control here is read by the till itself
+// (components/pos/pos-screen.tsx) — nothing on this form is decorative.
+//
+// The drawer is deliberately not a field. A counter does not "pick" a drawer;
+// it opens one when the first shift starts, and each shift is its own row. The
+// old picker let two tills point at one session, which merged two cash counts
+// into a single variance nobody could explain.
 
 import * as React from "react";
 import { z } from "zod";
+import { KeyRoundIcon, ShieldCheckIcon } from "lucide-react";
+import { toast } from "sonner";
 import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { SelectInput, SwitchInput, TextAreaInput, TextInput } from "@/components/shared/form-field";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { branchesStore, registersStore, staffStore } from "@/lib/data/collections";
-import { NO_REGISTER, posTerminalsStore } from "@/lib/data/pos";
+import { branchesStore, staffStore } from "@/lib/data/collections";
+import { createTerminal, posTerminalsStore, setApprovalPin, updateTerminal } from "@/lib/data/pos";
 import type { PosTerminal } from "@/types";
 
 const FORMATS: { value: PosTerminal["format"]; label: string }[] = [
@@ -22,28 +40,20 @@ const FORMATS: { value: PosTerminal["format"]; label: string }[] = [
 
 const branchItems = () => branchesStore.get().map((b) => ({ value: b.name, label: b.name }));
 
-/** The drawer options, named by register and location so two branches never collide. */
-const registerItems = () => [
-  ...registersStore.get().map((r) => ({
-    value: r.id,
-    label: `${r.name} · ${r.branchName} (${r.status})`,
-  })),
-  { value: NO_REGISTER, label: "No drawer yet — open one at the till" },
-];
-
 const staffItems = () =>
   staffStore
     .get()
     .filter((s) => s.status !== "invited")
     .map((s) => ({ value: s.name, label: s.name, role: s.role }));
 
-type FormTab = "counter" | "money" | "staff" | "rules" | "receipt";
+type FormTab = "counter" | "money" | "staff" | "rules" | "security" | "receipt";
 
 const TABS: { value: FormTab; label: string }[] = [
   { value: "counter", label: "Counter" },
   { value: "money", label: "Money" },
   { value: "staff", label: "Cashiers" },
   { value: "rules", label: "Permissions" },
+  { value: "security", label: "Security" },
   { value: "receipt", label: "Receipt" },
 ];
 
@@ -53,9 +63,9 @@ const FIELD_TAB: Record<string, FormTab> = {
   name: "counter",
   active: "counter",
   branchName: "counter",
-  registerId: "counter",
   openingCash: "counter",
   taxRate: "money",
+  taxInclusive: "money",
   roundingIncrement: "money",
   receiptPrefix: "money",
   receiptNext: "money",
@@ -72,6 +82,10 @@ const FIELD_TAB: Record<string, FormTab> = {
   allowNegativeStock: "rules",
   enterAddsFirst: "rules",
   clearSearchAfterAdd: "rules",
+  holdExpiryMinutes: "rules",
+  requireApproval: "security",
+  voidWindowMinutes: "security",
+  cashOutLimit: "security",
   format: "receipt",
   printOnSale: "receipt",
   header: "receipt",
@@ -92,9 +106,11 @@ type TerminalFormValues = {
   name: string;
   active: boolean;
   branchName: string;
+  /** Carried through unchanged: the drawer is opened by the till, not chosen here. */
   registerId: string;
   openingCash: number;
   taxRate: number;
+  taxInclusive: boolean;
   roundingIncrement: number;
   receiptPrefix: string;
   receiptNext: number;
@@ -111,6 +127,10 @@ type TerminalFormValues = {
   allowNegativeStock: boolean;
   enterAddsFirst: boolean;
   clearSearchAfterAdd: boolean;
+  holdExpiryMinutes: number;
+  requireApproval: boolean;
+  voidWindowMinutes: number;
+  cashOutLimit: number;
   format: PosTerminal["format"];
   printOnSale: boolean;
   header: string;
@@ -125,21 +145,30 @@ type TerminalFormValues = {
 };
 
 /**
- * Names are how a till is recognised on the till switcher and on a printed receipt,
- * so two counters cannot share one. Built with the live store, minus the row being
- * edited, so saving a till does not collide with itself.
+ * Names and prefixes are how a till is recognised — on the switcher, on a
+ * receipt, and in the numbering sequence. Two counters cannot share either, so
+ * both are checked against the live store minus the row being edited.
  */
-const terminalSchema = (nameTaken: (name: string) => boolean) =>
+const terminalSchema = (
+  nameTaken: (name: string) => boolean,
+  prefixTaken: (prefix: string) => boolean,
+  hasPin: boolean,
+) =>
   z
     .object({
       name: z.string().min(2, "Name is required"),
       active: z.boolean(),
       branchName: z.string().min(2, "Pick a location"),
-      registerId: z.string().min(1, "Pick a drawer or choose none"),
+      registerId: z.string(),
       openingCash: z.coerce.number().min(0, "Cannot be negative"),
       taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100"),
-      roundingIncrement: z.coerce.number().min(0, "Cannot be negative"),
-      receiptPrefix: z.string().min(1, "Required"),
+      taxInclusive: z.boolean(),
+      roundingIncrement: z.coerce.number().min(0, "Cannot be negative").max(10, "Too large to be a rounding step"),
+      receiptPrefix: z
+        .string()
+        .min(2, "At least 2 characters")
+        .max(6, "At most 6 characters")
+        .regex(/^[A-Za-z0-9]+$/, "Letters and digits only"),
       receiptNext: z.coerce.number().int("Whole numbers only").min(1),
       quickAmountsText: z.string(),
       defaultCustomerName: z.string().min(2, "Required"),
@@ -154,6 +183,10 @@ const terminalSchema = (nameTaken: (name: string) => boolean) =>
       allowNegativeStock: z.boolean(),
       enterAddsFirst: z.boolean(),
       clearSearchAfterAdd: z.boolean(),
+      holdExpiryMinutes: z.coerce.number().int("Whole minutes only").min(0, "Cannot be negative").max(1440, "A day is the maximum"),
+      requireApproval: z.boolean(),
+      voidWindowMinutes: z.coerce.number().int("Whole minutes only").min(0, "Cannot be negative").max(1440, "A day is the maximum"),
+      cashOutLimit: z.coerce.number().min(0, "Cannot be negative"),
       format: z.enum(["thermal-80", "thermal-58", "a4"]),
       printOnSale: z.boolean(),
       header: z.string(),
@@ -169,6 +202,15 @@ const terminalSchema = (nameTaken: (name: string) => boolean) =>
     .superRefine((values, ctx) => {
       if (nameTaken(values.name)) {
         ctx.addIssue({ code: "custom", path: ["name"], message: "Another till already has this name" });
+      }
+      // Two tills sharing a prefix hand out the same receipt number, and the
+      // paper can no longer be traced back to one drawer.
+      if (prefixTaken(values.receiptPrefix.toUpperCase())) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["receiptPrefix"],
+          message: "Another till prints this prefix — receipt numbers would collide",
+        });
       }
       // A discount permission without a ceiling would let a cashier take the whole
       // line off, so the two are only allowed to disagree in one direction.
@@ -188,12 +230,23 @@ const terminalSchema = (nameTaken: (name: string) => boolean) =>
           message: "The operator has to be one of the assigned cashiers",
         });
       }
+      // A live till whose approval switch has no PIN behind it refuses the very
+      // voids it was configured to protect.
+      if (values.active && values.requireApproval && !hasPin) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["requireApproval"],
+          message: "Set the approval PIN from the till's row menu before enabling this counter",
+        });
+      }
     });
 
 const NEW_TILL: Partial<TerminalFormValues> = {
   active: true,
+  registerId: "",
   openingCash: 200,
   taxRate: 15,
+  taxInclusive: false,
   roundingIncrement: 0,
   receiptPrefix: "RCP",
   receiptNext: 1,
@@ -209,6 +262,12 @@ const NEW_TILL: Partial<TerminalFormValues> = {
   allowNegativeStock: false,
   enterAddsFirst: true,
   clearSearchAfterAdd: true,
+  holdExpiryMinutes: 240,
+  // Off by default: a counter that asks for a PIN nobody has set cannot be
+  // enabled, and a fresh till should be usable before it is hardened.
+  requireApproval: false,
+  voidWindowMinutes: 15,
+  cashOutLimit: 100,
   format: "thermal-80",
   printOnSale: true,
   header: "Thank you for shopping with us",
@@ -231,9 +290,11 @@ function payloadOf(values: TerminalFormValues) {
     name: values.name,
     active: values.active,
     branchName: values.branchName,
-    registerId: values.registerId === NO_REGISTER ? "" : values.registerId,
+    // Untouched: only opening a shift points a till at a drawer.
+    registerId: values.registerId,
     openingCash: values.openingCash,
     taxRate: values.taxRate,
+    taxInclusive: values.taxInclusive,
     roundingIncrement: values.roundingIncrement,
     // Stored as numbers so the payment pad can loop over them; typed as one line.
     quickAmounts: values.quickAmountsText
@@ -257,6 +318,12 @@ function payloadOf(values: TerminalFormValues) {
     allowNegativeStock: values.allowNegativeStock,
     enterAddsFirst: values.enterAddsFirst,
     clearSearchAfterAdd: values.clearSearchAfterAdd,
+    holdExpiryMinutes: values.holdExpiryMinutes,
+    requireApproval: values.requireApproval,
+    // A switched-off approval keeps the window and limit for when it is turned
+    // back on, but a zero window would mean "always approve", so it is kept.
+    voidWindowMinutes: values.voidWindowMinutes,
+    cashOutLimit: values.cashOutLimit,
     format: values.format,
     printOnSale: values.printOnSale,
     header: values.header,
@@ -275,8 +342,8 @@ export function PosTerminalForm({
   trigger = "New POS",
   ...props
 }: EditableFormProps<PosTerminal> & { trigger?: string } = {}) {
-  const editing = Boolean(props.record);
   const [tab, setTab] = React.useState<FormTab>("counter");
+  const record = props.record;
 
   const schema = React.useMemo(
     () =>
@@ -284,9 +351,14 @@ export function PosTerminalForm({
         (name) =>
           posTerminalsStore
             .get()
-            .some((other) => other.id !== props.record?.id && other.name.toLowerCase() === name.toLowerCase()),
+            .some((other) => other.id !== record?.id && other.name.toLowerCase() === name.toLowerCase()),
+        (prefix) =>
+          posTerminalsStore
+            .get()
+            .some((other) => other.id !== record?.id && other.receiptPrefix.toUpperCase() === prefix.toUpperCase()),
+        Boolean(record?.approvalPinHash),
       ),
-    [props.record?.id],
+    [record?.id, record?.approvalPinHash],
   );
 
   return (
@@ -300,24 +372,29 @@ export function PosTerminalForm({
       size="grid"
       defaultValues={NEW_TILL as TerminalFormValues}
       schema={schema}
-      record={props.record}
+      record={record}
       open={props.open}
       onOpenChange={props.onOpenChange}
-      collection={posTerminalsStore}
+      // Edits go through updateTerminal rather than the raw store so a changed
+      // tax rate or discount ceiling lands in the counter's audit trail.
+      collection={{ update: (id, patch) => updateTerminal(id, patch as Partial<PosTerminal>) }}
       onInvalid={(errors) => {
         const next = tabForErrors(errors as Record<string, unknown>);
         if (next) setTab(next);
       }}
       toRecord={payloadOf}
-      // Arrays and the drawer sentinel do not line up with a field name for name, so
-      // they come back through here; everything else is prefilled by FormDialog.
-      fromRecord={(record) => ({
-        quickAmountsText: ((record.quickAmounts as number[] | undefined) ?? []).join(", "),
-        registerId: (record.registerId as string) || NO_REGISTER,
+      // Arrays do not line up with a field name for name, so they come back
+      // through here. `staffNames` matters most: FormDialog skips object values
+      // when it flattens a row, so without this line editing a till would quietly
+      // hand it back to every active staff member.
+      fromRecord={(row) => ({
+        quickAmountsText: ((row.quickAmounts as number[] | undefined) ?? []).join(", "),
+        registerId: (row.registerId as string) ?? "",
+        staffNames: (row.staffNames as string[] | undefined) ?? [],
       })}
       onSubmit={(values) => {
         // Creating writes exactly the payload editing does, plus the id.
-        posTerminalsStore.add({ id: `pos-${Date.now()}`, ...payloadOf(values) } as PosTerminal);
+        createTerminal({ id: `pos-${Date.now()}`, ...payloadOf(values) } as PosTerminal);
       }}
     >
       {({ control, register }) => (
@@ -349,28 +426,19 @@ export function PosTerminalForm({
                 description="Sales, stock and reports are booked here."
               />
             </div>
-            <div className="grid grid-cols-2 gap-4">
-              <SelectInput
-                control={control}
-                name="registerId"
-                label="Drawer"
-                items={registerItems()}
-                description="The session this counter balances against. Opening a shift starts one if there is none."
-              />
-              <TextInput
-                control={control}
-                name="openingCash"
-                label="Float laid in"
-                type="number"
-                step="0.01"
-                description="Counted in when the shift opens, and what the close is checked against."
-              />
-            </div>
+            <TextInput
+              control={control}
+              name="openingCash"
+              label="Float laid in"
+              type="number"
+              step="0.01"
+              description="Suggested at the start of a shift. The cashier types what was actually counted, and the close is checked against that."
+            />
             <SwitchInput
               control={control}
               name="active"
               label="Enabled"
-              description="A disabled till disappears from the POS but keeps every receipt it printed."
+              description="A disabled till disappears from the POS but keeps every receipt it printed and every shift it ran."
             />
           </TabsContent>
 
@@ -385,8 +453,14 @@ export function PosTerminalForm({
                 step="0.01"
                 description="0 means no rounding."
               />
-              <TextInput control={control} name="receiptPrefix" label="Receipt prefix" required />
+              <TextInput control={control} name="receiptPrefix" label="Receipt prefix" required description="Unique to this till." />
             </div>
+            <SwitchInput
+              control={control}
+              name="taxInclusive"
+              label="Prices already include the tax"
+              description="On: the tax is carved out of the shelf price and the total stays as marked. Off: tax is added on top."
+            />
             <div className="grid grid-cols-2 gap-4">
               <TextInput
                 control={control}
@@ -517,6 +591,46 @@ export function PosTerminalForm({
                 />
               </div>
             </div>
+            <TextInput
+              control={control}
+              name="holdExpiryMinutes"
+              label="Held sales expire after (minutes)"
+              type="number"
+              description="A parked basket that is never recalled stops holding stock after this. 0 keeps it until it is discarded."
+            />
+          </TabsContent>
+
+          <TabsContent value="security" className="grid gap-4 pt-4">
+            <div className="rounded-lg border p-3">
+              <SwitchInput
+                control={control}
+                name="requireApproval"
+                label="Ask for the counter PIN on sensitive actions"
+                description="Voids outside the window, cash out above the limit, and an operator change while a shift is open."
+              />
+              <p className="mt-2 flex items-start gap-1.5 text-xs text-muted-foreground">
+                <ShieldCheckIcon className="mt-0.5 size-3.5 shrink-0" />
+                The PIN itself is set from the till&apos;s row menu on POS setup, so it is never typed into a
+                form that stays open on a shop floor screen.
+              </p>
+            </div>
+            <div className="grid grid-cols-2 gap-4">
+              <TextInput
+                control={control}
+                name="voidWindowMinutes"
+                label="Void allowed unaided for (minutes)"
+                type="number"
+                description="A mis-ring seconds after the sale is a correction, not a fraud. 0 means every void needs the PIN."
+              />
+              <TextInput
+                control={control}
+                name="cashOutLimit"
+                label="Cash out without approval up to"
+                type="number"
+                step="0.01"
+                description="Anything above this needs the PIN. 0 means every cash-out does."
+              />
+            </div>
           </TabsContent>
 
           <TabsContent value="receipt" className="grid gap-4 pt-4">
@@ -553,5 +667,99 @@ export function PosTerminalForm({
         </Tabs>
       )}
     </FormDialog>
+  );
+}
+
+/**
+ * The approval PIN. Separate from the till form on purpose: a counter's override
+ * credential should be entered by a manager, not typed into a dialog that may be
+ * left open behind the till.
+ */
+export function ApprovalPinDialog({
+  terminal,
+  open,
+  onOpenChange,
+}: {
+  terminal: PosTerminal;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [pin, setPin] = React.useState("");
+  const [again, setAgain] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+  const valid = /^\d{4,8}$/.test(pin) && pin === again;
+
+  async function save() {
+    if (!valid) return;
+    setBusy(true);
+    const done = await setApprovalPin(terminal, pin);
+    setBusy(false);
+    if (!done) {
+      toast.error("That PIN was not accepted. Use 4 to 8 digits.");
+      return;
+    }
+    onOpenChange(false);
+    setPin("");
+    setAgain("");
+    toast.success(`Approval PIN set on ${terminal.name}.`);
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-sm">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <KeyRoundIcon className="size-4" />
+            Approval PIN · {terminal.name}
+          </DialogTitle>
+          <DialogDescription>
+            Used to authorise a void outside its window, a cash-out above the limit, and an operator change
+            mid-shift. Stored as a salted hash, never as the digits.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="grid gap-3">
+          <label className="grid gap-1.5">
+            <span className="text-sm font-medium">New PIN (4–8 digits)</span>
+            <Input
+              type="password"
+              inputMode="numeric"
+              autoComplete="new-password"
+              value={pin}
+              onChange={(e) => setPin(e.target.value.replace(/\D/g, "").slice(0, 8))}
+              className="tabular-nums tracking-[0.3em]"
+            />
+          </label>
+          <label className="grid gap-1.5">
+            <span className="text-sm font-medium">Repeat it</span>
+            <Input
+              type="password"
+              inputMode="numeric"
+              autoComplete="new-password"
+              value={again}
+              onChange={(e) => setAgain(e.target.value.replace(/\D/g, "").slice(0, 8))}
+              className="tabular-nums tracking-[0.3em]"
+            />
+          </label>
+          {again.length > 0 && pin !== again && (
+            <p className="text-xs text-destructive">The two entries do not match.</p>
+          )}
+          {terminal.approvalPinHash ? (
+            <p className="text-xs text-muted-foreground">
+              A PIN is already set. Saving replaces it — the old one stops working immediately.
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">No PIN is set on this counter yet.</p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button onClick={save} disabled={!valid || busy}>
+            {busy ? "Saving…" : "Set PIN"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

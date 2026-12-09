@@ -135,6 +135,12 @@ export type StockItem = {
   incoming: number;
   reorderPoint: number;
   status: "in_stock" | "low" | "out";
+  /** Stock Counts only: book on-hand at the moment the count was taken. */
+  expected?: number;
+  /** Stock Counts only: counted − expected. Non-zero means the shelf and book disagree. */
+  variance?: number;
+  /** Stock Counts only: when the count was recorded. */
+  countedAt?: string;
 };
 
 export type StockMovement = {
@@ -147,6 +153,11 @@ export type StockMovement = {
   branchName: string;
   reference: string;
   staffName: string;
+  /** Set by flows that know the ids, so the ledger can be reconciled exactly. */
+  productId?: string;
+  branchId?: string;
+  /** Why the movement happened (adjustment reason, count variance, transfer route). */
+  note?: string;
 };
 
 export type Customer = {
@@ -185,6 +196,17 @@ export type Sale = {
   total: number;
   method: string;
   status: "completed" | "voided" | "returned" | "part_returned" | "due";
+  /** The counter that took the money, so a void knows which drawer to reverse. */
+  terminalId?: string;
+  /**
+   * What was actually rung up. A sale that only stores a count cannot be
+   * reversed line by line, and a return or a credit note has nothing to read.
+   */
+  lines?: SaleLine[];
+  /** A void is never a delete: the row keeps who reversed it and why. */
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
   /**
    * Invoice maths and terms. Optional because the seeded history and the POS
    * receipts predate them; a missing discount/tax simply reads as zero.
@@ -208,6 +230,18 @@ export type SaleItem = {
   unitPrice: number;
   discount: number;
   total: number;
+};
+
+/** One line as the till rang it: the price on the paper, not the current one. */
+export type SaleLine = {
+  productId: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unitPrice: number;
+  /** Money taken off this line, not a percentage. */
+  discount: number;
+  lineTotal: number;
 };
 
 export type PurchaseOrder = {
@@ -327,12 +361,20 @@ export type Register = {
   float: number;
   cashSales: number;
   expectedCash: number;
+  /**
+   * The counter this drawer belongs to. One row per shift, never one row reused:
+   * a closed shift is a record of what was counted, and reopening over it would
+   * erase the variance a manager still has to answer for.
+   */
+  terminalId?: string;
   /** Cash in/out logged against this session, newest last. */
   moves?: CashMove[];
   /** What was counted when the shift closed, and the difference from expected. */
   countedCash?: number;
   variance?: number;
   closedAt?: string;
+  /** Who counted the drawer out. Not always the person who opened it. */
+  closedBy?: string;
 };
 
 export type NotificationItem = {
@@ -769,6 +811,29 @@ export type PosTerminal = {
   /** Barcode gun: Enter adds the top match rather than only filtering. */
   enterAddsFirst: boolean;
   clearSearchAfterAdd: boolean;
+  // ---- Money handling ------------------------------------------------------
+  /**
+   * The prices in the catalog already include the tax, so the till carves the
+   * tax back out of the total instead of adding it on top. Getting this wrong
+   * overcharges every customer by the tax rate, which is why it is a counter
+   * setting and not a display preference.
+   */
+  taxInclusive: boolean;
+  /**
+   * Ask for the counter's approval PIN before a sensitive action: voiding a
+   * sale outside the window, taking more cash out than the limit, or changing
+   * the operator while a shift is open.
+   */
+  requireApproval: boolean;
+  /** Salted hash of the approval PIN. Empty means no PIN has been set yet. */
+  approvalPinHash: string;
+  approvalPinSalt: string;
+  /** Minutes after a sale in which its cashier may void it unaided. 0 = always approve. */
+  voidWindowMinutes: number;
+  /** Cash out above this needs approval. 0 = every cash-out needs it. */
+  cashOutLimit: number;
+  /** A parked sale expires after this, so an abandoned cart cannot hold stock forever. */
+  holdExpiryMinutes: number;
   // ---- What goes on the receipt --------------------------------------------
   header: string;
   footer: string;
@@ -784,8 +849,7 @@ export type PosTerminal = {
 };
 
 /** A line of a printed document. Stored, never resolved at print time. */
-export type PrintDocumentLine = {
-  description: string;
+export type PrintDocumentLine = {  description: string;
   sku?: string;
   quantity: number;
   unit?: string;
@@ -821,6 +885,14 @@ export type PrintDocument = {
   taxLabel: string;
   taxRate: number;
   tax: number;
+  /**
+   * True when the prices already included the tax. The paper then prints the tax
+   * as "included" instead of adding it to the subtotal, so the lines still add up
+   * to the total the customer paid.
+   */
+  taxInclusive?: boolean;
+  /** What cash rounding moved the total by, printed so the arithmetic is honest. */
+  rounding?: number;
   total: number;
   paid: number;
   change: number;
@@ -842,6 +914,56 @@ export type PrintDocument = {
   printCount: number;
 };
 
+/**
+ * A sale parked at the counter. It keeps the lines and the cashier, because a
+ * held sale is money waiting on the shop floor, not a UI state: the customer
+ * steps aside and the same basket must come back exactly as it was.
+ */
+export type PosHold = {
+  id: string;
+  terminalId: string;
+  terminalName: string;
+  /** Short number the cashier calls out to recall it. */
+  number: number;
+  at: string;
+  cashierName: string;
+  customerName: string;
+  lines: CartLine[];
+};
+
+/** The actions a counter is audited for. */
+export type PosAuditKind =
+  | "shift-open"
+  | "shift-close"
+  | "cash-in"
+  | "cash-out"
+  | "sale"
+  | "void"
+  | "hold"
+  | "resume"
+  | "operator"
+  | "config"
+  | "reprint";
+
+/**
+ * One line of the counter's own log. Cash handling is the part of a shop where
+ * money can leave without a matching sale, so every shift, drawer move, void,
+ * override and configuration change is recorded against a person and a time.
+ * Append-only by convention: an entry is never edited, only added.
+ */
+export type PosAuditEvent = {
+  id: string;
+  at: string;
+  terminalId: string;
+  terminalName: string;
+  kind: PosAuditKind;
+  /** Who did it. "POS setup" for a configuration change made from the back office. */
+  actor: string;
+  amount?: number;
+  /** Receipt number, shift id or field name, so an entry can be traced. */
+  reference?: string;
+  detail: string;
+};
 
 /** One raw material line of a recipe: how much of it a batch consumes. */
 export type RecipeComponent = {

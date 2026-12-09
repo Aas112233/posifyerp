@@ -55,6 +55,10 @@ export function issueDocument(input: {
   taxLabel: string;
   taxRate: number;
   tax: number;
+  /** Prices already carried the tax, so the paper prints it as included. */
+  taxInclusive?: boolean;
+  /** Cash rounding applied to the total, kept so the printed lines add up. */
+  rounding?: number;
   total: number;
   paid?: number;
   change?: number;
@@ -90,6 +94,8 @@ export function issueDocument(input: {
     taxLabel: input.taxLabel,
     taxRate: input.taxRate,
     tax: input.tax,
+    taxInclusive: input.taxInclusive ?? false,
+    rounding: input.rounding ?? 0,
     total: input.total,
     paid: input.paid ?? input.total,
     change: input.change ?? 0,
@@ -112,11 +118,11 @@ export function issueDocument(input: {
   return row;
 }
 
-/** Cash rounding of a total — 0 or negative leaves it alone. */
-export function roundToIncrement(total: number, increment: number): number {
-  if (!increment || increment <= 0) return total;
-  return Math.round((total / increment) * increment * 100) / 100;
-}
+/**
+ * Cash rounding lives with the till, not the printer: the counter decides what
+ * the customer owes. Re-exported here so the print surface keeps one import.
+ */
+export { roundToIncrement } from "@/lib/data/pos";
 
 /** Mark a print, so a reprint can be labelled and counted. */
 export function markPrinted(id: string) {

@@ -214,6 +214,12 @@ const EDGES = new Map<AnyCollection, Edge[]>([
     posTerminalsStore,
     [{ child: documentsStore, group: "printed documents", byId: "terminalId" }],
   ],
+  // A drawer a counter is still balancing cannot be deleted out from under it —
+  // the next shift would open against a session that is no longer there.
+  [
+    registersStore,
+    [{ child: posTerminalsStore, group: "POS tills", byId: "registerId" }],
+  ],
 ]);
 
 const COUNTERS = new Map<AnyCollection, CounterEdge[]>([

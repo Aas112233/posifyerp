@@ -19,7 +19,10 @@ export function createCollection<T extends { id: string }>(seed: T[]) {
   return {
     get: () => items,
     add(item: Omit<T, "id"> & { id?: string }) {
-      items = [...items, { ...item, id: item.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` } as T];
+      const id = item.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      // Two rows with one id would update() together and duplicate table keys.
+      if (items.some((it) => it.id === id)) throw new Error(`Duplicate record id: ${id}`);
+      items = [...items, { ...item, id } as T];
       emit();
       return items[items.length - 1];
     },
