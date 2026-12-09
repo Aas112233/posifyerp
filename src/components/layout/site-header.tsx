@@ -65,14 +65,6 @@ export function SiteHeader() {
 
   return (
     <header className="sticky top-0 z-20 flex w-full shrink-0 flex-col border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
-      {/* Demo-mode banner */}
-      <div className="flex items-center justify-center gap-2 bg-primary/5 px-4 py-1.5 text-xs text-muted-foreground">
-        <InfoIcon className="size-3 shrink-0 text-primary" />
-        <span className="truncate">
-          Demo mode: deletes, settings changes and outgoing messages are disabled. Everything else works.
-        </span>
-      </div>
-
       <div className="flex h-14 w-full items-center gap-2 px-4">
         <SidebarTrigger className="-ml-1" />
         <Separator orientation="vertical" className="mr-1 h-4" />

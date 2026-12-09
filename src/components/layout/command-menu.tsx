@@ -18,20 +18,9 @@ import {
   CommandList,
   CommandSeparator,
 } from "@/components/ui/command";
-import { navigation, type NavItem } from "@/config/navigation";
+import { flattenNavigation } from "@/config/navigation";
 
-function flatten(items: NavItem[], group: string, out: { title: string; group: string; href: string; icon: NavItem["icon"] }[]) {
-  for (const item of items) {
-    if (item.items?.length) flatten(item.items, group, out);
-    else out.push({ title: item.title, group, href: item.href, icon: item.icon });
-  }
-}
-
-const allDestinations = navigation.flatMap((g) => {
-  const out: { title: string; group: string; href: string; icon: NavItem["icon"] }[] = [];
-  flatten(g.items, g.title, out);
-  return out;
-});
+const allDestinations = flattenNavigation();
 
 export function CommandMenu({ open, setOpen }: { open: boolean; setOpen: (o: boolean) => void }) {
   const router = useRouter();
@@ -75,7 +64,7 @@ export function CommandMenu({ open, setOpen }: { open: boolean; setOpen: (o: boo
         <CommandSeparator />
         <CommandGroup heading="Pages">
           {allDestinations.map((d) => (
-            <CommandItem key={d.href + d.title} onSelect={() => go(d.href)}>
+            <CommandItem key={d.key} onSelect={() => go(d.href)}>
               <d.icon />
               <span>{d.title}</span>
               <span className="text-muted-foreground ml-auto text-xs">{d.group}</span>

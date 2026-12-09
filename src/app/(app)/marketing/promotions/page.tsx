@@ -31,7 +31,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.kind}`}
       columns={columns}
       rows={promos}
+      collection={promotionsStore}
       action={<PromotionForm />}
+      editWithForm
     />
   );
 }

@@ -33,7 +33,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.channel}`}
       columns={columns}
       rows={campaigns}
+      collection={campaignsStore}
       action={<CampaignForm />}
+      editWithForm
     />
   );
 }

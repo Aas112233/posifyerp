@@ -5,7 +5,7 @@
 // an API call — the swap point is the store in `src/lib/data/store.ts`).
 
 import * as React from "react";
-import { useForm, type Control, type DefaultValues, type FieldValues, type Resolver, type SubmitHandler, type UseFormRegister } from "react-hook-form";
+import { useForm, type Control, type DefaultValues, type FieldValues, type Resolver, type SubmitErrorHandler, type SubmitHandler, type UseFormRegister, type UseFormSetValue } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import type { z } from "zod";
 import { Button } from "@/components/ui/button";
@@ -19,16 +19,58 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { Loader2Icon, PlusIcon } from "lucide-react";
+import { DIALOG_HEIGHTS, DIALOG_SIZES, type DialogSize } from "@/components/shared/dialog-sizes";
+import { toast } from "sonner";
+import { cn } from "@/lib/utils";
+
+/**
+ * What a screen passes down to reuse one form component for both creating and
+ * updating. DataTablePage clones its own action form with these, so a page's
+ * "New X" dialog is also the row's Update dialog — same fields, same labels,
+ * same validation.
+ */
+export type EditableFormProps<R = Record<string, unknown>> = {
+  record?: R & { id: string };
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+};
 
 type FormDialogProps<T extends FieldValues> = {
   trigger: string;
   title: string;
   description?: string;
   submitLabel?: string;
+  /** Toast shown after a successful submit. Defaults to a plain "Saved". */
+  successMessage?: string;
   schema: z.ZodType<T>;
   defaultValues: NoInfer<DefaultValues<T>>;
-  onSubmit: NoInfer<SubmitHandler<T>>;
-  children: NoInfer<React.ReactNode | ((ctx: { control: Control<T>; register: UseFormRegister<T> }) => React.ReactNode)>;
+  /** Create path. Editing writes through `collection` + `toRecord` instead. */
+  onSubmit?: NoInfer<SubmitHandler<T>>;
+  /** Runs when validation fails; tabbed forms use it to reveal the offending tab. */
+  onInvalid?: NoInfer<SubmitErrorHandler<T>>;
+  /** Dialog width. Defaults to one column of fields; see shared/dialog-sizes. */
+  size?: DialogSize;
+  /** Overrides the dialog width for one-off shapes. */
+  contentClassName?: string;
+  /** The row being edited. Together with collection + toRecord this turns the
+   *  create dialog into the update dialog — same fields, same validation. */
+  record?: Record<string, unknown> & { id: string };
+  /** Store the row came from; while editing, writes go through update(). */
+  collection?: { update: (id: string, patch: Record<string, unknown>) => void };
+  /** Form values → the fields to write. */
+  toRecord?: (values: NoInfer<T>) => Record<string, unknown>;
+  /** Row → form values, for rows that do not line up with the fields name for name. */
+  fromRecord?: (record: Record<string, unknown>) => NoInfer<Partial<T>>;
+  editTitle?: string;
+  editSubmitLabel?: string;
+  /** Controlled open state, so a table row can open this form as well as its own trigger. */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Drops the built-in "New X" button when the parent drives opening instead. */
+  hideTrigger?: boolean;
+  /** Style of the built-in trigger button; outline for a secondary action. */
+  triggerVariant?: "default" | "outline";
+  children: NoInfer<React.ReactNode | ((ctx: { control: Control<T>; register: UseFormRegister<T>; setValue: UseFormSetValue<T> }) => React.ReactNode)>;
 };
 
 export function FormDialog<T extends FieldValues>({
@@ -36,47 +78,98 @@ export function FormDialog<T extends FieldValues>({
   title,
   description,
   submitLabel = "Save",
+  successMessage,
   schema,
   defaultValues,
   onSubmit,
+  onInvalid,
+  size = "default",
+  contentClassName,
+  record,
+  collection,
+  toRecord,
+  fromRecord,
+  editTitle,
+  editSubmitLabel,
+  open,
+  onOpenChange,
+  hideTrigger,
+  triggerVariant = "default",
   children,
 }: FormDialogProps<T>) {
-  const [open, setOpen] = React.useState(false);
+  const [internalOpen, setInternalOpen] = React.useState(false);
+  // Controlled when a parent passes `open`, so the same form can be opened from
+  // a table row as well as from its own trigger button.
+  const isOpen = open ?? internalOpen;
+  const editing = Boolean(record);
+
+  // Edit mode prefills from the row: every plain value on it, then fromRecord for
+  // the fields whose shape differs (arrays, an id where the row keeps a name, …).
+  // Callers do not have to list the fields they did not change.
+  const seeds = React.useMemo<DefaultValues<T>>(() => {
+    if (!record) return defaultValues as DefaultValues<T>;
+    const flat: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (key === "id" || value === null || typeof value === "object") continue;
+      flat[key] = value;
+    }
+    return { ...defaultValues, ...flat, ...(fromRecord?.(record) ?? {}) } as DefaultValues<T>;
+  }, [record, defaultValues, fromRecord]);
+
   const form = useForm<T>({
     resolver: zodResolver(schema as never) as unknown as Resolver<T>,
-    defaultValues,
+    defaultValues: seeds,
   });
 
-  function handleSubmit(values: T) {
-    onSubmit(values);
-    setOpen(false);
-    form.reset(defaultValues);
+  function setIsOpen(next: boolean) {
+    if (open === undefined) setInternalOpen(next);
+    onOpenChange?.(next);
   }
 
+  function handleSubmit(values: T) {
+    if (record && collection && toRecord) {
+      // Updating writes the same payload the create path builds.
+      collection.update(record.id, toRecord(values));
+    } else {
+      onSubmit?.(values);
+    }
+    setIsOpen(false);
+    form.reset(seeds);
+    toast.success(successMessage ?? (editing ? "Changes saved" : "Saved"));
+  }
+
+  // One dialog, one set of fields: only the wording changes between the two jobs.
+  const heading = editing ? editTitle ?? `Edit ${title.replace(/^(New|Add|Record|Issue) /, "")}` : title;
+  const cta = editing ? editSubmitLabel ?? "Save changes" : submitLabel;
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger
-        render={
-          <Button>
-            <PlusIcon />
-            {trigger}
-          </Button>
-        }
-      />
-      <DialogContent className="max-h-[85svh] overflow-y-auto sm:max-w-lg">
+    <Dialog open={isOpen} onOpenChange={setIsOpen}>
+      {!hideTrigger && !editing && (
+        <DialogTrigger
+          render={
+            <Button variant={triggerVariant}>
+              <PlusIcon />
+              {trigger}
+            </Button>
+          }
+        />
+      )}
+      <DialogContent
+        className={cn("overflow-y-auto", DIALOG_HEIGHTS[size], DIALOG_SIZES[size], contentClassName)}
+      >
         <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
+          <DialogTitle>{heading}</DialogTitle>
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
-        <form onSubmit={form.handleSubmit(handleSubmit)} className="grid gap-4">
-          {typeof children === "function" ? children({ control: form.control, register: form.register }) : children}
+        <form onSubmit={form.handleSubmit(handleSubmit, onInvalid)} className="grid gap-4">
+          {typeof children === "function" ? children({ control: form.control, register: form.register, setValue: form.setValue }) : children}
           <DialogFooter className="mt-1">
-            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            <Button type="button" variant="outline" onClick={() => setIsOpen(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={form.formState.isSubmitting}>
               {form.formState.isSubmitting && <Loader2Icon className="animate-spin" />}
-              {submitLabel}
+              {cta}
             </Button>
           </DialogFooter>
         </form>

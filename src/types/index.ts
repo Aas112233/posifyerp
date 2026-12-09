@@ -16,6 +16,20 @@ export type StaffMember = {
   branchId: string;
   status: "active" | "inactive" | "invited";
   createdAt: string;
+  /** Paid leave days allowed per year. Defaults to DEFAULT_LEAVE_ALLOWANCE. */
+  annualLeaveDays?: number;
+  /** Monthly gross, used by the payroll run. */
+  baseSalary?: number;
+};
+
+/**
+ * Who decided a request and when. Left optional because the seeded history was
+ * never decided inside the app.
+ */
+export type Decision = {
+  decidedBy?: string;
+  decidedAt?: string;
+  decisionNote?: string;
 };
 
 export type Role = {
@@ -45,6 +59,40 @@ export type Unit = {
   abbreviation: string;
 };
 
+// Sub-records edited on the product form's tabs. They ride along on the product
+// for now because the store is in memory; each maps to its own table (with
+// product_id) once the backend lands — schema.sql has no counterpart yet.
+export type ProductUnit = {
+  unitName: string;
+  unitCode: string;
+  barcode: string;
+  /** How many of this unit make up the base unit: 1 = each, 0.5 = half, 12 = case. */
+  fraction: number;
+  costPrice: number;
+};
+
+export type ProductPriceChannel = {
+  unitName: string;
+  channelCode: string;
+  price: number;
+  /** Percentage off the channel price. */
+  discount: number;
+};
+
+export type ProductThreshold = {
+  unitName: string;
+  min: number;
+  max: number;
+  reorderAlert: number;
+};
+
+export type ProductTax = {
+  category: string;
+  rate: number;
+  inclusive: boolean;
+  exempt: boolean;
+};
+
 export type Product = {
   id: string;
   sku: string;
@@ -60,6 +108,19 @@ export type Product = {
   stock: number;
   reorderPoint: number;
   status: "active" | "archived";
+  /** Availability flags. Absent on rows that predate them, where "on" is the default. */
+  saleable?: boolean;
+  purchasable?: boolean;
+  /** Consumed by recipes rather than sold. Pickers for materials/outputs filter on it. */
+  rawMaterial?: boolean;
+  // Product form tabs. Optional so existing catalog rows and the products list
+  // are unaffected until a product is re-saved through the new form.
+  nameAlt?: string;
+  description?: string;
+  productUnits?: ProductUnit[];
+  priceChannels?: ProductPriceChannel[];
+  thresholds?: ProductThreshold[];
+  tax?: ProductTax;
 };
 
 export type StockItem = {
@@ -79,7 +140,7 @@ export type StockItem = {
 export type StockMovement = {
   id: string;
   at: string;
-  type: "sale" | "purchase" | "adjustment" | "transfer_in" | "transfer_out" | "return";
+  type: "sale" | "purchase" | "adjustment" | "transfer_in" | "transfer_out" | "return" | "production_in" | "production_out";
   productName: string;
   sku: string;
   quantity: number;
@@ -124,6 +185,20 @@ export type Sale = {
   total: number;
   method: string;
   status: "completed" | "voided" | "returned" | "part_returned" | "due";
+  /**
+   * Invoice maths and terms. Optional because the seeded history and the POS
+   * receipts predate them; a missing discount/tax simply reads as zero.
+   */
+  subtotal?: number;
+  discount?: number;
+  /** "amount" or "percent" — how the document-level discount above was typed. */
+  discountMode?: string;
+  /** Total taken off by the per-line discounts. */
+  lineDiscount?: number;
+  taxRate?: number;
+  tax?: number;
+  dueAt?: string;
+  notes?: string;
 };
 
 export type SaleItem = {
@@ -145,6 +220,80 @@ export type PurchaseOrder = {
   lines: number;
   total: number;
   status: "draft" | "sent" | "partially_received" | "received" | "cancelled";
+  /** Costing and terms, as on a sale: optional so older rows still read. */
+  subtotal?: number;
+  discount?: number;
+  discountMode?: string;
+  lineDiscount?: number;
+  taxRate?: number;
+  tax?: number;
+  freight?: number;
+  dueAt?: string;
+  notes?: string;
+};
+
+/**
+ * What a supplier is charging: typed from scratch, or received straight from a
+ * purchase order by its number (`poNo` traces the source document).
+ */
+export type PurchaseInvoice = {
+  id: string;
+  invoiceNo: string;
+  poNo?: string;
+  supplierName: string;
+  branchName: string;
+  at: string;
+  dueAt?: string;
+  lines: number;
+  total: number;
+  subtotal?: number;
+  discount?: number;
+  taxRate?: number;
+  tax?: number;
+  freight?: number;
+  paid: number;
+  status: "open" | "part_paid" | "paid";
+  notes?: string;
+};
+
+/** App-wide preferences. One row; Settings → General edits the currency. */
+export type AppSettings = {
+  id: string;
+  /** ISO 4217 code — "USD", "EUR", "KES"… every formatter reads it. */
+  currency: string;
+};
+
+/**
+ * How the paper documents are numbered and taxed. One row, edited on
+ * Settings → Documents; every document form reads it instead of carrying its
+ * own hardcoded prefix.
+ */export type DocumentSettings = {
+  id: string;
+  quotationPrefix: string;
+  quotationNext: number;
+  invoicePrefix: string;
+  invoiceNext: number;
+  orderPrefix: string;
+  orderNext: number;
+  billPrefix: string;
+  billNext: number;
+  purchaseInvoicePrefix: string;
+  purchaseInvoiceNext: number;
+  /** QTN-2026-0412 keeps the year in the middle; off gives QTN-0412. */
+  useYear: boolean;
+  /** 4 -> 0412. */
+  padding: number;
+  /** Column heading on documents: VAT, GST, Sales tax… */
+  taxLabel: string;
+  defaultTaxRate: number;
+  /** When true the prices typed already include the tax. */
+  taxInclusive: boolean;
+  /** Days from the document date to when the customer must pay. */
+  customerTermsDays: number;
+  /** Days from the bill date to when you must pay the supplier. */
+  supplierTermsDays: number;
+  /** Printed at the foot of quotes and invoices. */
+  invoiceFooter: string;
 };
 
 export type SupplierBill = {
@@ -158,6 +307,15 @@ export type SupplierBill = {
   status: "open" | "part_paid" | "paid" | "overdue";
 };
 
+/** A drawer move that is not a sale: money put in or taken out mid-shift. */
+export type CashMove = {
+  at: string;
+  kind: "in" | "out";
+  amount: number;
+  /** Why the drawer changed — the reason an auditor looks for. */
+  note?: string;
+};
+
 export type Register = {
   id: string;
   name: string;
@@ -169,6 +327,12 @@ export type Register = {
   float: number;
   cashSales: number;
   expectedCash: number;
+  /** Cash in/out logged against this session, newest last. */
+  moves?: CashMove[];
+  /** What was counted when the shift closed, and the difference from expected. */
+  countedCash?: number;
+  variance?: number;
+  closedAt?: string;
 };
 
 export type NotificationItem = {
@@ -210,7 +374,7 @@ export type LeaveRequest = {
   days: number;
   status: "pending" | "approved" | "declined";
   reason: string;
-};
+} & Decision;
 
 export type DashboardKpi = {
   netSales: number;
@@ -448,7 +612,7 @@ export type ClaimRow = {
   amount: number;
   date: string;
   status: string;
-};
+} & Decision;
 
 export type PayRunRow = {
   id: string;
@@ -477,4 +641,255 @@ export type CustomerReceiptRow = {
   method: string;
   amount: number;
   status: string;
+};
+
+/**
+ * A tender type the business accepts. Records name it (sale.method,
+ * customerReceipts.method, supplierPayments.method) rather than linking an id,
+ * the same way units and branches are referenced in this model. `code` matches
+ * the payment_method enum in db/schema.sql for when the backend lands.
+ */
+export type PaymentTypeRow = {
+  id: string;
+  /** What the records store and the tables show: "Mobile money". */
+  name: string;
+  /** Stable machine key: "mobile_money". */
+  code: string;
+  kind: string;
+  /** Cash & Bank account the money settles into; "" when it is not tracked. */
+  accountName: string;
+  /** Offered as a button on the POS keypad. */
+  atTill: boolean;
+  /** A customer can pay with it: POS and customer receipts. */
+  atSale: boolean;
+  /** You can settle a supplier bill with it. */
+  atPurchase: boolean;
+  active: boolean;
+  /** Preselected on the money-in pickers. */
+  defaultSale: boolean;
+  /** Preselected on the money-out pickers. */
+  defaultPurchase: boolean;
+};
+
+// ---- Printing ----
+
+/**
+ * The business as it appears at the head of a printed document. A tax invoice is
+ * not valid without the registration numbers, so these live in their own settings
+ * row rather than being scattered through the document forms.
+ */
+export type CompanyProfile = {
+  id: string;
+  /** Printed name; the legal name goes on documents that need it. */
+  name: string;
+  legalName: string;
+  address: string;
+  phone: string;
+  email: string;
+  /** Taxpayer identification number. */
+  tin: string;
+  vatNumber: string;
+  /** Shown on invoices so a customer can pay in. */
+  bankDetails: string;
+  /** Absolute or relative image path; omitted from the print when blank. */
+  logoUrl: string;
+};
+
+/** Paper a document is issued on. A4 is a full sheet for a fiscal-style invoice. */
+export type PrintFormat = "thermal-80" | "thermal-58" | "a4";
+
+/**
+ * Which optional lines a till puts on the paper. A4 headers are fixed, so these
+ * only drive the thermal layout. Copied onto a document when it is issued.
+ */
+export type PosPrintFlags = {
+  logo: boolean;
+  tin: boolean;
+  taxLines: boolean;
+  sku: boolean;
+  cashier: boolean;
+  barcode: boolean;
+};
+
+/**
+ * One physical counter: its own paper, tax, receipt sequence, drawer and staff.
+ * Several rows, because a shop has several counters and they share none of those.
+ * Deliberately separate from CompanyProfile — the company block is the same on
+ * every document, while everything here is a per-counter choice.
+ *
+ * Every rule on this type is enforced by the till itself. A rule with nothing to
+ * drive does not belong on this type.
+ */
+export type PosTerminal = {
+  id: string;
+  /** What the cashier picks in the till switcher: "Main counter". */
+  name: string;
+  /** A disabled till drops out of the POS but keeps its history. */
+  active: boolean;
+  // ---- Printing ------------------------------------------------------------
+  format: PrintFormat;
+  /** Print when a sale completes; off leaves it to the reprint button. */
+  printOnSale: boolean;
+  // ---- Money rules the till applies to a sale ------------------------------
+  /** Value added tax percentage charged at this counter. */
+  taxRate: number;
+  /** Cash rounding applied to the grand total, 0 to switch it off. */
+  roundingIncrement: number;
+  /** Shortcut buttons on the payment pad, ascending. */
+  quickAmounts: number[];
+  /** Receipt number prefix, e.g. RCP. */
+  receiptPrefix: string;
+  /** Next receipt number. Per till: two registers never share a sequence. */
+  receiptNext: number;
+  // ---- Who and where the sale belongs to ----------------------------------
+  /** Used unless a customer is attached to the sale. */
+  defaultCustomerName: string;
+  /** Who may run this till. Empty means any active staff member may be picked. */
+  staffNames: string[];
+  /** Preselected at the till when that member is allowed on this counter. */
+  cashierName: string;
+  branchName: string;
+  /** The drawer session this till balances against — Register Sessions rows. */
+  registerId: string;
+  /** Float laid in when the shift is opened. */
+  openingCash: number;
+  // ---- Counter rules -------------------------------------------------------
+  /** Refuse to sell until the drawer has been opened for the shift. */
+  requireShift: boolean;
+  /** Every sale must carry a customer. */
+  requireCustomer: boolean;
+  /** Attach a customer once the total passes this. 0 switches it off. */
+  customerRequiredAbove: number;
+  allowDiscount: boolean;
+  /** Ceiling on a line discount, as a percentage of that line's gross. */
+  maxDiscountPercent: number;
+  allowPriceChange: boolean;
+  /** Off = the till refuses a quantity above what is on hand. */
+  allowNegativeStock: boolean;
+  /** Barcode gun: Enter adds the top match rather than only filtering. */
+  enterAddsFirst: boolean;
+  clearSearchAfterAdd: boolean;
+  // ---- What goes on the receipt --------------------------------------------
+  header: string;
+  footer: string;
+  /** Lines a customer rarely needs but an auditor does. */
+  showLogo: boolean;
+  showTin: boolean;
+  showTaxLines: boolean;
+  showItemsCode: boolean;
+  showCashier: boolean;
+  showBarcode: boolean;
+  /** Statement under the totals, e.g. a return policy. */
+  returnPolicy: string;
+};
+
+/** A line of a printed document. Stored, never resolved at print time. */
+export type PrintDocumentLine = {
+  description: string;
+  sku?: string;
+  quantity: number;
+  unit?: string;
+  price: number;
+  discount?: number;
+  total: number;
+};
+
+/**
+ * What was handed to the customer. Documents snapshot their own content — party
+ * name, prices, footer text — because a document already printed must not change
+ * when the underlying record is edited later. Corrections are a new document
+ * (a credit note), never an edit of this row.
+ */
+export type PrintDocument = {
+  id: string;
+  kind: "pos-receipt" | "sale-invoice" | "quotation" | "purchase-order" | "purchase-invoice" | "payment-receipt";
+  /** The document's own number, taken from the numbering rules at save time. */
+  number: string;
+  /** Row it came from (sale id, order id), for tracing back. */
+  sourceId?: string;
+  businessName: string;
+  businessAddress: string;
+  businessPhone: string;
+  businessTin: string;
+  businessVat: string;
+  branchName: string;
+  partyName: string;
+  at: string;
+  lines: PrintDocumentLine[];
+  subtotal: number;
+  discount: number;
+  taxLabel: string;
+  taxRate: number;
+  tax: number;
+  total: number;
+  paid: number;
+  change: number;
+  method: string;
+  cashierName: string;
+  footer: string;
+  /** The till's own line printed under the totals, copied at issue time. */
+  headerText?: string;
+  /** Copy of the return policy at issue time, so a later edit doesn't apply. */
+  returnPolicyText?: string;
+  /** The till that issued it, and its name, so a reprint can say where it came from. */
+  terminalId?: string;
+  terminalName?: string;
+  /** Which optional lines this paper was printed with, as they were at issue. */
+  printFlags?: PosPrintFlags;
+  /** Which layout it was issued on; a reprint keeps the original format. */
+  format: PrintFormat;
+  printedAt?: string;
+  printCount: number;
+};
+
+
+/** One raw material line of a recipe: how much of it a batch consumes. */
+export type RecipeComponent = {
+  productId: string;
+  productName: string;
+  /** The material's own unit, so "2.5 kg" never reads as "2.5 of anything". */
+  unitName: string;
+  quantity: number;
+};
+
+/** A bill of materials: what goes into making one batch of a product. */
+export type RecipeRow = {
+  id: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  /** Unit the finished product is counted in: piece, carton, … */
+  unitName: string;
+  /** Units of the finished product one batch yields. */
+  yieldQuantity: number;
+  components: RecipeComponent[];
+  /** Material cost of one finished unit, derived from component costs. */
+  cost: number;
+  status: "active" | "inactive";
+};
+
+export type ProductionOrder = {
+  id: string;
+  reference: string;
+  at: string;
+  productId: string;
+  productName: string;
+  sku: string;
+  /** Unit the output is counted in; the finished product's own. */
+  unitName: string;
+  /** Good units that enter stock. */
+  quantity: number;
+  /** Finished units lost in the batch. Materials are still consumed for them. */
+  wastage: number;
+  /** Warehouse the raw materials are drawn from. */
+  fromBranchId: string;
+  fromBranchName: string;
+  /** Warehouse the finished goods are saved into. */
+  toBranchId: string;
+  toBranchName: string;
+  /** Estimated material cost for the whole batch, wastage included. */
+  cost: number;
+  status: "draft" | "in_progress" | "completed" | "cancelled";
+  staffName: string;
+  notes?: string;
 };

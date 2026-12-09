@@ -123,9 +123,6 @@ export function SignInForm() {
                 </span>
               </button>
             ))}
-            <p className="pt-1 text-xs text-muted-foreground">
-              Demo mode: deletes, settings changes and outgoing messages are disabled. Everything else works.
-            </p>
           </CardContent>
         </Card>
       </div>

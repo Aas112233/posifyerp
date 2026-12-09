@@ -29,7 +29,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.channel}`}
       columns={columns}
       rows={templates}
+      collection={messageTemplatesStore}
       action={<TemplateForm />}
+      editWithForm
     />
   );
 }

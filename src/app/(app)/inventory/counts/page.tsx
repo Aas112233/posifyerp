@@ -26,6 +26,7 @@ export default function Page() {
       searchKeys={(r) => `${r.productName} ${r.sku}`}
       columns={columns}
       rows={rows}
+      collection={countsStore}
       action={<StockCountForm />}
     />
   );

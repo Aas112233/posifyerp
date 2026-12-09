@@ -4,8 +4,10 @@ import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ChevronsUpDownIcon, CheckIcon, CircleUserIcon, LogOutIcon, CreditCardIcon } from "lucide-react";
-import { navigation, type NavItem } from "@/config/navigation";
-import { branches } from "@/lib/data/mock";
+import { isActivePath, navigation, type NavItem } from "@/config/navigation";
+import { branchesStore } from "@/lib/data/collections";
+import { useCollection } from "@/lib/data/store";
+import { SidebarSearch, SidebarSearchResults } from "@/components/layout/sidebar-search";
 import {
   Sidebar,
   SidebarContent,
@@ -32,13 +34,10 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ChevronRightIcon } from "lucide-react";
 
-function isActivePath(pathname: string, href: string) {
-  if (href === "/dashboard") return pathname === "/dashboard" || pathname === "/";
-  return pathname === href || pathname.startsWith(href + "/");
-}
-
 function BranchSwitcher() {
   const [current, setCurrent] = React.useState("all");
+  // Store-backed so a warehouse created on the Warehouses screen lands here.
+  const branches = useCollection(branchesStore);
   const currentLabel = current === "all" ? "All my branches" : branches.find((b) => b.id === current)?.name ?? "All my branches";
 
   return (
@@ -137,6 +136,13 @@ function SidebarNavItem({ item, depth = 0 }: { item: NavItem; depth?: number }) 
 }
 
 export function AppSidebar() {
+  const pathname = usePathname();
+  // Query is tagged with the page it was typed on, so navigating away ends the search.
+  const [search, setSearch] = React.useState({ path: pathname, query: "" });
+  const query = search.path === pathname ? search.query : "";
+  const setQuery = (next: string) => setSearch({ path: pathname, query: next });
+  const searching = query.trim().length > 0;
+
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -145,20 +151,25 @@ export function AppSidebar() {
             <BranchSwitcher />
           </SidebarMenuItem>
         </SidebarMenu>
+        <SidebarSearch value={query} onValueChange={setQuery} />
       </SidebarHeader>
       <SidebarContent>
-        {navigation.map((group) => (
-          <SidebarGroup key={group.key} className="py-1">
-            <SidebarGroupLabel className="text-[10px] font-semibold tracking-[0.14em] text-sidebar-foreground/45 uppercase">
-              {group.title}
-            </SidebarGroupLabel>
-            <SidebarMenu>
-              {group.items.map((item) => (
-                <SidebarNavItem key={item.key} item={item} />
-              ))}
-            </SidebarMenu>
-          </SidebarGroup>
-        ))}
+        {searching ? (
+          <SidebarSearchResults query={query} onNavigate={() => setQuery("")} />
+        ) : (
+          navigation.map((group) => (
+            <SidebarGroup key={group.key} className="py-1">
+              <SidebarGroupLabel className="text-[10px] font-semibold tracking-[0.14em] text-sidebar-foreground/45 uppercase">
+                {group.title}
+              </SidebarGroupLabel>
+              <SidebarMenu>
+                {group.items.map((item) => (
+                  <SidebarNavItem key={item.key} item={item} />
+                ))}
+              </SidebarMenu>
+            </SidebarGroup>
+          ))
+        )}
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>

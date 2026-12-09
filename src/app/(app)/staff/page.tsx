@@ -26,6 +26,7 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.email} ${r.role}`}
       columns={columns}
       rows={staff}
+      collection={staffStore}
       action={<StaffInviteForm />}
     />
   );

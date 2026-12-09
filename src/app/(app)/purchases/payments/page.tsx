@@ -25,6 +25,7 @@ export default function Page() {
       searchKeys={(r) => `${r.billNo} ${r.supplierName}`}
       columns={columns}
       rows={payments}
+      collection={supplierPaymentsStore}
       action={<SupplierPaymentForm />}
     />
   );

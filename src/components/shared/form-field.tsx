@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { DatePicker } from "@/components/shared/date-picker";
 import { cn } from "@/lib/utils";
 
 type RhfFieldProps<T extends FieldValues, Name extends Path<T>> = {
@@ -73,18 +74,31 @@ function TextInput<T extends FieldValues, Name extends Path<T>>({
       description={description}
       required={required}
       className={className}
-      render={({ value, onChange, onBlur, invalid }) => (
-        <Input
-          id={name}
-          type={type}
-          step={step}
-          placeholder={placeholder}
-          value={(value as string | number | undefined) ?? ""}
-          onChange={(e) => onChange(type === "number" ? (e.target.value === "" ? undefined : Number(e.target.value)) : e.target.value)}
-          onBlur={onBlur}
-          aria-invalid={invalid}
-        />
-      )}
+      render={({ value, onChange, onBlur, invalid }) =>
+        type === "date" ? (
+          <DatePicker
+            id={name}
+            value={(value as string) ?? ""}
+            onChange={(v) => {
+              onChange(v);
+              onBlur();
+            }}
+            invalid={invalid}
+            placeholder={placeholder}
+          />
+        ) : (
+          <Input
+            id={name}
+            type={type}
+            step={step}
+            placeholder={placeholder}
+            value={(value as string | number | undefined) ?? ""}
+            onChange={(e) => onChange(type === "number" ? (e.target.value === "" ? undefined : Number(e.target.value)) : e.target.value)}
+            onBlur={onBlur}
+            aria-invalid={invalid}
+          />
+        )
+      }
     />
   );
 }

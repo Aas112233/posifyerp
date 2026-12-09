@@ -1,3 +1,5 @@
+"use client";
+
 import Link from "next/link";
 import { ArrowRightIcon, BanknoteIcon, LandmarkIcon, TruckIcon, WalletIcon } from "lucide-react";
 import { Panel, PanelBody, PanelHeader } from "@/components/dashboard/panel";

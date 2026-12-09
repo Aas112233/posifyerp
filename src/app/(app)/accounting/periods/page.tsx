@@ -37,6 +37,7 @@ export default function Page() {
       searchKeys={(r) => r.period}
       columns={columns}
       rows={periods}
+      collection={periodsStore}
     />
   );
 }

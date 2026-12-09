@@ -1,17 +1,20 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import { categoriesStore, brandsStore, unitsStore, optionTemplatesStore } from "@/lib/data/collections";
 import type { Category, Brand, Unit, OptionTemplateRow } from "@/types";
 
-export function CategoryForm() {
+export function CategoryForm(props: EditableFormProps<Category> = {}) {
   return (
     <FormDialog
       trigger="New category"
       title="New category"
       submitLabel="Create category"
+      collection={categoriesStore}
+      toRecord={(values) => ({ name: values.name, parentId: values.parentId || null })}
+      {...props}
       schema={z.object({
         name: z.string().min(2, "Name is required"),
         parentId: z.string().optional(),
@@ -40,12 +43,15 @@ export function CategoryForm() {
   );
 }
 
-export function BrandForm() {
+export function BrandForm(props: EditableFormProps<Brand> = {}) {
   return (
     <FormDialog
       trigger="New brand"
       title="New brand"
       submitLabel="Create brand"
+      collection={brandsStore}
+      toRecord={(values) => ({ name: values.name })}
+      {...props}
       schema={z.object({ name: z.string().min(1, "Name is required") })}
       defaultValues={{}}
       onSubmit={(values) => {
@@ -57,12 +63,15 @@ export function BrandForm() {
   );
 }
 
-export function UnitForm() {
+export function UnitForm(props: EditableFormProps<Unit> = {}) {
   return (
     <FormDialog
       trigger="New unit"
       title="New unit of measure"
       submitLabel="Create unit"
+      collection={unitsStore}
+      toRecord={(values) => ({ name: values.name, abbreviation: values.abbreviation })}
+      {...props}
       schema={z.object({
         name: z.string().min(1, "Name is required"),
         abbreviation: z.string().min(1, "Abbreviation required"),
@@ -82,13 +91,22 @@ export function UnitForm() {
   );
 }
 
-export function OptionTemplateForm() {
+export function OptionTemplateForm(props: EditableFormProps<OptionTemplateRow> = {}) {
   return (
     <FormDialog
       trigger="New template"
       title="New option template"
       description="Reusable variant options like size or color."
       submitLabel="Create template"
+      collection={optionTemplatesStore}
+      // The row keeps the options as a list; the form edits them as one line of
+      // comma separated text, so the two need mapping in both directions.
+      toRecord={(values) => ({
+        name: values.name,
+        options: values.optionsText.split(",").map((s: string) => s.trim()).filter(Boolean),
+      })}
+      fromRecord={(record) => ({ optionsText: ((record.options as string[]) ?? []).join(", ") })}
+      {...props}
       schema={z.object({
         name: z.string().min(1, "Name is required"),
         optionsText: z.string().min(1, "Add at least one option"),

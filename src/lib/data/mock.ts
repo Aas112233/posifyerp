@@ -16,6 +16,7 @@ import type {
   Register,
   NotificationItem,
   Expense,
+  PaymentTypeRow,
   AttendanceEntry,
   LeaveRequest,
   DashboardKpi,
@@ -79,6 +80,7 @@ export const units: Unit[] = [
   { id: "u-3", name: "Litre", abbreviation: "L" },
   { id: "u-4", name: "Pack", abbreviation: "pk" },
   { id: "u-5", name: "Tray", abbreviation: "tr" },
+  { id: "u-6", name: "Carton", abbreviation: "ctn" },
 ];
 
 const productNames = [
@@ -132,6 +134,39 @@ export const products: Product[] = productNames.map((name, i) => {
   };
 });
 
+// Production inputs. They are catalog products like any other, flagged so the
+// recipe and receiving pickers can offer only materials.
+export const rawMaterials: Product[] = (
+  [
+    { id: "rm-1", name: "Wheat Flour", unitName: "Kilogram", cost: 0.85, stock: 240, reorderPoint: 60 },
+    { id: "rm-2", name: "Sugar, Refined", unitName: "Kilogram", cost: 1.1, stock: 180, reorderPoint: 50 },
+    { id: "rm-3", name: "Fresh Milk, Bulk", unitName: "Litre", cost: 0.95, stock: 90, reorderPoint: 30 },
+    { id: "rm-4", name: "Eggs, Farm Tray", unitName: "Tray", cost: 6.5, stock: 40, reorderPoint: 15 },
+    { id: "rm-5", name: "Baking Powder", unitName: "Kilogram", cost: 4.2, stock: 12, reorderPoint: 5 },
+  ] as const
+).map((m, i) => ({
+  ...m,
+  sku: `SKU-RM${String(i + 1).padStart(2, "0")}`,
+  barcode: `62${String(300000100 + i * 137)}`,
+  categoryId: categories.find((c) => c.name === "Groceries")!.id,
+  categoryName: "Groceries",
+  brandId: brands.find((b) => b.name === "Unbranded")!.id,
+  brandName: "Unbranded",
+  price: 0,
+  status: "active" as const,
+  saleable: false,
+  purchasable: true,
+  rawMaterial: true,
+}));
+products.push(...rawMaterials);
+
+// Finished goods are counted the way production counts them, not by weight.
+const productionUnits: Record<string, string> = { "p-6": "Carton", "p-8": "Piece" };
+for (const product of products) {
+  const unit = productionUnits[product.id];
+  if (unit) product.unitName = unit;
+}
+
 export const stockItems: StockItem[] = products.slice(0, 18).map((p, i) => {
   const onHand = p.stock;
   const status = onHand === 0 ? "out" : onHand <= p.reorderPoint ? "low" : "in_stock";
@@ -149,6 +184,23 @@ export const stockItems: StockItem[] = products.slice(0, 18).map((p, i) => {
     status,
   };
 });
+
+// Materials sit in the main branch until a receiving invoice puts them elsewhere.
+stockItems.push(
+  ...rawMaterials.map((m) => ({
+    id: `stk-${m.id}`,
+    productId: m.id,
+    productName: m.name,
+    sku: m.sku,
+    branchId: branches[0].id,
+    branchName: branches[0].name,
+    onHand: m.stock,
+    reserved: 0,
+    incoming: 0,
+    reorderPoint: m.reorderPoint,
+    status: (m.stock === 0 ? "out" : m.stock <= m.reorderPoint ? "low" : "in_stock") as StockItem["status"],
+  })),
+);
 
 const movementTypes = ["sale", "purchase", "adjustment", "transfer_in", "transfer_out", "return"] as const;
 export const stockMovements: StockMovement[] = Array.from({ length: 24 }, (_, i) => {
@@ -195,8 +247,26 @@ export const suppliers: Supplier[] = [
   { id: "su-5", name: "Highland Coffee Export", phone: "+251 955 678 901", email: "export@highland.example", balance: 5600, overdueBalance: 0, productCount: 18 },
 ];
 
+/**
+ * Tender types the business accepts. Everything that asks "how was this paid?"
+ * reads this through paymentTypesStore, so a sale, a receipt and a supplier
+ * payment can no longer spell the same method three different ways.
+ */
+export const paymentTypes: PaymentTypeRow[] = [
+  { id: "pt-1", name: "Cash", code: "cash", kind: "Cash", accountName: "Main cash drawer", atTill: true, atSale: true, atPurchase: false, active: true, defaultSale: true, defaultPurchase: false },
+  { id: "pt-2", name: "Card", code: "card", kind: "Card", accountName: "Commercial Bank", atTill: true, atSale: true, atPurchase: true, active: true, defaultSale: false, defaultPurchase: false },
+  { id: "pt-3", name: "Mobile money", code: "mobile_money", kind: "Wallet", accountName: "Mobile wallet", atTill: true, atSale: true, atPurchase: true, active: true, defaultSale: false, defaultPurchase: false },
+  { id: "pt-4", name: "Bank transfer", code: "bank_transfer", kind: "Bank", accountName: "Commercial Bank", atTill: false, atSale: true, atPurchase: true, active: true, defaultSale: false, defaultPurchase: true },
+  // Money out only — a customer can never pay with it.
+  { id: "pt-5", name: "Cheque", code: "cheque", kind: "Bank", accountName: "Commercial Bank", atTill: false, atSale: false, atPurchase: true, active: true, defaultSale: false, defaultPurchase: false },
+  // Switched off: it still shows on older sales, but is offered nowhere new.
+  { id: "pt-6", name: "Store credit", code: "store_credit", kind: "Credit", accountName: "", atTill: false, atSale: true, atPurchase: false, active: false, defaultSale: false, defaultPurchase: false },
+];
+
 const saleStatuses = ["completed", "completed", "completed", "due", "voided", "returned", "part_returned"] as const;
-const methods = ["Cash", "Card", "Mobile Money", "Bank transfer", "Store Credit"];
+// History only ever used money-in types, including the retired one, so the delete
+// protection on Payment types has something real to find.
+const methods = paymentTypes.filter((p) => p.atSale).map((p) => p.name);
 
 export const sales: Sale[] = Array.from({ length: 30 }, (_, i) => {
   const status = saleStatuses[i % saleStatuses.length];

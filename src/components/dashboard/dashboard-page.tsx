@@ -27,7 +27,9 @@ import { LowStockCard, TopProductsCard } from "@/components/dashboard/stock-prod
 import { FinancialSummary } from "@/components/dashboard/financial-summary";
 import { HrWidgets } from "@/components/dashboard/hr-widgets";
 import { SegmentedControl } from "@/components/dashboard/chart-kit";
-import { branches, billsDue, registers } from "@/lib/data/mock";
+import { billsDue, registers } from "@/lib/data/mock";
+import { branchesStore } from "@/lib/data/collections";
+import { useCollection } from "@/lib/data/store";
 import {
   buildDashboardSnapshot,
   ranges,
@@ -156,6 +158,9 @@ export function DashboardPage() {
     : "";
   const updated = now ? now.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "…";
 
+  // Store-backed so a warehouse created on the Warehouses screen filters the
+  // dashboard as well.
+  const branches = useCollection(branchesStore);
   const branchItems = [{ value: "all", label: "All branches" }, ...branches.map((item) => ({ value: item.id, label: item.name }))];
 
   return (

@@ -26,7 +26,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.email} ${r.phone}`}
       columns={columns}
       rows={suppliers}
+      collection={suppliersStore}
       action={<SupplierForm />}
+      editWithForm
     />
   );
 }

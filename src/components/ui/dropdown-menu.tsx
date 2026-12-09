@@ -52,15 +52,22 @@ function DropdownMenuGroup({ ...props }: MenuPrimitive.Group.Props) {
   return <MenuPrimitive.Group data-slot="dropdown-menu-group" {...props} />
 }
 
+// Base UI's Menu.GroupLabel throws ("MenuGroupContext is missing") unless it is
+// rendered inside <Menu.Group>. Every label in this app is a plain menu header
+// (avatar card, "Working at", "Notifications") rather than an accessible label
+// bound to a group of items, so render a div: a label can then be dropped
+// straight into <DropdownMenuContent>, the way the Radix build allowed.
+// For real label <-> items association, wrap both in <DropdownMenuGroup> and
+// use MenuPrimitive.GroupLabel directly.
 function DropdownMenuLabel({
   className,
   inset,
   ...props
-}: MenuPrimitive.GroupLabel.Props & {
+}: React.ComponentProps<"div"> & {
   inset?: boolean
 }) {
   return (
-    <MenuPrimitive.GroupLabel
+    <div
       data-slot="dropdown-menu-label"
       data-inset={inset}
       className={cn(

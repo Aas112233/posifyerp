@@ -34,6 +34,7 @@ export default function Page() {
       searchKeys={(r) => `${r.ref} ${r.customer}`}
       columns={columns}
       rows={receipts}
+      collection={customerReceiptsStore}
       action={<CustomerReceiptForm />}
     />
   );

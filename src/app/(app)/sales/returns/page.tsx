@@ -28,6 +28,7 @@ export default function Page() {
       searchKeys={(r) => `${r.receiptNo} ${r.customerName}`}
       columns={columns}
       rows={returns}
+      collection={returnsStore}
       action={<ReturnForm />}
     />
   );

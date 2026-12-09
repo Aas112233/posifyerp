@@ -1,8 +1,8 @@
 "use client";
 
+import Link from "next/link";
 import * as React from "react";
 import { useForm, Controller } from "react-hook-form";
-import { z } from "zod";
 import { CheckCircle2Icon } from "lucide-react";
 import { PageHeader } from "@/components/layout/page-header";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,31 +13,25 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { CURRENCY_OPTIONS, appSettingsStore, setCurrency } from "@/lib/data/app-settings";
+import { useCollection } from "@/lib/data/store";
 
-const settingsSchema = z.object({
-  storeName: z.string().min(2),
-  currency: z.string().min(1),
-  taxRate: z.coerce.number().min(0).max(100),
-  timezone: z.string().min(1),
-  askCustomer: z.boolean(),
-  autoPrint: z.boolean(),
-  priceOverride: z.boolean(),
-});
+type SettingsValues = {
+  storeName: string;
+  taxRate: number;
+  timezone: string;
+  askCustomer: boolean;
+  autoPrint: boolean;
+  priceOverride: boolean;
+};
 
-type SettingsValues = z.infer<typeof settingsSchema>;
-
-const posToggles: { name: keyof SettingsValues; title: string; desc: string }[] = [
-  { name: "priceOverride", title: "Allow price override", desc: "Cashiers can change a price with permission" },
-  { name: "askCustomer", title: "Ask for customer on every sale", desc: "Prompt to attach a customer before charging" },
-  { name: "autoPrint", title: "Print receipt automatically", desc: "Receipts print as soon as a sale completes" },
-];
 
 export default function Page() {
   const [saved, setSaved] = React.useState(false);
   const { register, control, handleSubmit } = useForm<SettingsValues>({
     defaultValues: {
       storeName: "Posify Demo Store",
-      currency: "USD ($)",
       taxRate: 15,
       timezone: "GMT+3",
       priceOverride: false,
@@ -45,6 +39,8 @@ export default function Page() {
       autoPrint: true,
     },
   });
+  // Currency is its own live setting: picking one re-labels the whole app at once.
+  const [appSettings] = useCollection(appSettingsStore);
 
   function onSubmit() {
     setSaved(true);
@@ -81,7 +77,23 @@ export default function Page() {
             </div>
             <div className="grid gap-2">
               <Label htmlFor="currency">Currency</Label>
-              <Input id="currency" {...register("currency")} />
+              <Select
+                items={CURRENCY_OPTIONS.map((option) => ({ ...option }))}
+                value={appSettings.currency}
+                onValueChange={(value) => setCurrency(String(value))}
+              >
+                <SelectTrigger id="currency" className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CURRENCY_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">Applies across the app immediately.</p>
             </div>
             <div className="grid gap-2">
               <Label htmlFor="taxRate">Tax rate (%)</Label>
@@ -94,28 +106,20 @@ export default function Page() {
           </CardContent>
         </Card>
 
+        {/* POS behaviour lives with the till, not here: these controls used to sit
+            on this form and save nothing. See POS → POS setup. */}
         <Card className="gap-4">
           <CardHeader className="space-y-0">
             <CardTitle className="text-base">POS</CardTitle>
-            <CardDescription>How the till works.</CardDescription>
+            <CardDescription>
+              Receipt format, tax at the counter, cash shortcuts and the rest of the till rules are
+              managed on the POS setup screen.
+            </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-4">
-            {posToggles.map((t) => (
-              <Controller
-                key={t.name}
-                control={control}
-                name={t.name}
-                render={({ field }) => (
-                  <Field orientation="horizontal">
-                    <FieldContent>
-                      <FieldLabel htmlFor={t.name}>{t.title}</FieldLabel>
-                      <FieldDescription>{t.desc}</FieldDescription>
-                    </FieldContent>
-                    <Switch checked={Boolean(field.value)} onCheckedChange={field.onChange} id={t.name} />
-                  </Field>
-                )}
-              />
-            ))}
+          <CardContent>
+            <Button variant="outline" size="sm" render={<Link href="/pos/setup" />}>
+              Open POS setup
+            </Button>
           </CardContent>
         </Card>
 

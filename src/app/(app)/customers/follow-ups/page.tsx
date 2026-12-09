@@ -24,6 +24,7 @@ export default function Page() {
       searchKeys={(r) => r.name}
       columns={columns}
       rows={followUps}
+      collection={followUpsStore}
       action={<FollowUpForm />}
     />
   );

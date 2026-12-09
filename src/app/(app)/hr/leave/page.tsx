@@ -27,6 +27,7 @@ export default function Page() {
       searchKeys={(r) => `${r.staffName} ${r.type}`}
       columns={columns}
       rows={leaves}
+      collection={leaveStore}
       action={<LeaveForm />}
     />
   );

@@ -18,8 +18,10 @@ import {
   ClipboardList,
   TriangleAlert,
   FileBox,
-  ShoppingCart,
+  Factory,
+  CookingPot,
   Boxes,
+  ShoppingCart,
   FileText,
   HandCoins,
   Gift,
@@ -48,6 +50,7 @@ import {
   CalendarDays,
   CalendarOff,
   Banknote,
+  Wallet,
   ClipboardCheck,
   Award,
   UserPlus,
@@ -72,6 +75,35 @@ export type NavGroup = {
   items: NavItem[];
 };
 
+/** A navigable leaf page, flattened out of the nested navigation tree. */
+export type NavDestination = {
+  key: string;
+  title: string;
+  href: string;
+  icon: LucideIcon;
+  group: string;
+  /** Titles of the parent items this page lives under, outermost first. */
+  trail: string[];
+};
+
+export function isActivePath(pathname: string, href: string) {
+  if (href === "/dashboard") return pathname === "/dashboard" || pathname === "/";
+  return pathname === href || pathname.startsWith(href + "/");
+}
+
+/** Every leaf page in the navigation tree, in sidebar order. */
+export function flattenNavigation(groups: NavGroup[] = navigation): NavDestination[] {
+  const out: NavDestination[] = [];
+  const walk = (items: NavItem[], group: NavGroup, trail: string[]) => {
+    for (const item of items) {
+      if (item.items?.length) walk(item.items, group, [...trail, item.title]);
+      else out.push({ key: `${group.key}:${[...trail, item.key].join(".")}`, title: item.title, href: item.href, icon: item.icon, group: group.title, trail });
+    }
+  };
+  for (const group of groups) walk(group.items, group, []);
+  return out;
+}
+
 export const navigation: NavGroup[] = [
   {
     key: "main",
@@ -79,6 +111,7 @@ export const navigation: NavGroup[] = [
     items: [
       { key: "dashboard", title: "Dashboard", href: "/dashboard", icon: LayoutDashboard },
       { key: "pos", title: "POS", href: "/pos", icon: ScanBarcode },
+      { key: "posSetup", title: "POS setup", href: "/pos/setup", icon: Settings },
       { key: "reports", title: "Reports", href: "/reports", icon: BarChart3 },
     ],
   },
@@ -119,6 +152,7 @@ export const navigation: NavGroup[] = [
         icon: Warehouse,
         items: [
           { key: "stock", title: "Stock", href: "/inventory", icon: Warehouse },
+          { key: "warehouses", title: "Warehouses", href: "/inventory/warehouses", icon: Building2 },
           { key: "adjustments", title: "Adjustments", href: "/inventory/adjustments", icon: SlidersHorizontal },
           { key: "transfers", title: "Transfers", href: "/inventory/transfers", icon: ArrowLeftRight },
           { key: "stockCounts", title: "Stock Counts", href: "/inventory/counts", icon: ClipboardList },
@@ -128,13 +162,24 @@ export const navigation: NavGroup[] = [
         ],
       },
       {
+        key: "production",
+        title: "Production",
+        href: "/production",
+        icon: Factory,
+        items: [
+          { key: "productionOrders", title: "Production Orders", href: "/production", icon: Factory },
+          { key: "recipes", title: "Recipes", href: "/production/recipes", icon: CookingPot },
+          { key: "rawMaterials", title: "Raw Materials", href: "/production/raw-materials", icon: Boxes },
+        ],
+      },
+      {
         key: "purchases",
         title: "Purchases",
         href: "/purchases/orders",
         icon: ShoppingCart,
         items: [
           { key: "purchaseOrders", title: "Purchase Orders", href: "/purchases/orders", icon: ShoppingCart },
-          { key: "goodsReceived", title: "Goods Received", href: "/purchases/receipts", icon: Boxes },
+          { key: "purchaseInvoices", title: "Purchase Invoices", href: "/purchases/invoices", icon: ReceiptText },
           { key: "supplierBills", title: "Supplier Bills", href: "/purchases/bills", icon: FileText },
           { key: "supplierPayments", title: "Supplier Payments", href: "/purchases/payments", icon: HandCoins },
           { key: "purchaseReturns", title: "Purchase Returns", href: "/purchases/returns", icon: Undo2 },
@@ -186,6 +231,7 @@ export const navigation: NavGroup[] = [
           { key: "customerReceipts", title: "Customer Receipts", href: "/accounting/receipts", icon: HandCoins },
           { key: "expenses", title: "Expenses", href: "/accounting/expenses", icon: Receipt },
           { key: "cashBank", title: "Cash & Bank", href: "/accounting/cash-bank", icon: Vault },
+          { key: "paymentTypes", title: "Payment types", href: "/accounting/payment-types", icon: Wallet },
           { key: "bankReconciliation", title: "Bank Reconciliation", href: "/accounting/bank-reconciliation", icon: ListChecks },
           { key: "ownerLoans", title: "Owner Loans", href: "/accounting/owner-loans", icon: Landmark },
           { key: "receivables", title: "Receivables", href: "/accounting/receivables", icon: Contact },

@@ -1,7 +1,7 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import {
   customerGroupsStore,
@@ -15,12 +15,16 @@ import type { CustomerGroupRow, SegmentRow, FollowUpRow, GiftCardRow } from "@/t
 const segmentFields = ["visits", "totalSpent", "due", "loyaltyPoints"] as const;
 const segmentOps = [">=", ">", "=", "<", "<="] as const;
 
-export function CustomerGroupForm() {
+export function CustomerGroupForm(props: EditableFormProps<CustomerGroupRow> = {}) {
   return (
     <FormDialog
       trigger="New group"
       title="New customer group"
       submitLabel="Create group"
+      collection={customerGroupsStore}
+      // `count` stays out of the form: it is derived from the members, not typed.
+      toRecord={(values) => ({ groupName: values.groupName, limit: values.limit ?? 0 })}
+      {...props}
       schema={z.object({
         groupName: z.string().min(2, "Name is required"),
         limit: z.coerce.number().min(0).default(0),
@@ -130,13 +134,18 @@ export function FollowUpForm() {
   );
 }
 
-export function GiftCardForm() {
+export function GiftCardForm(props: EditableFormProps<GiftCardRow> = {}) {
   return (
     <FormDialog
       trigger="Issue gift card"
       title="Issue a gift card"
       description="Stored-value card redeemable at the till."
       submitLabel="Issue card"
+      collection={giftCardsStore}
+      // The card number and its state are set when it is issued; editing changes
+      // only the holder and the balance.
+      toRecord={(values) => ({ issuedTo: values.issuedTo, balance: values.balance })}
+      {...props}
       schema={z.object({
         issuedTo: z.string().min(2, "Name the holder"),
         balance: z.coerce.number().positive("Initial balance required"),

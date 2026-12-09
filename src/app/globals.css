@@ -271,3 +271,45 @@
     transition: none;
   }
 }
+
+/* ---- Printing -------------------------------------------------------------
+   Only the document is printed: --print-width is set per document by the print
+   route, so a thermal roll and an A4 sheet each get their own page geometry.
+   Screen colours are forced because a receipt printed without its text colour
+   would lose the bold totals. */
+@media print {
+  :root {
+    --print-width: 80mm;
+  }
+
+  @page {
+    margin: 0;
+    size: var(--print-width) auto;
+  }
+
+  html,
+  body {
+    background: #fff !important;
+  }
+
+  /* Everything the app draws around a page is chrome, not paper. */
+  body * {
+    visibility: hidden;
+  }
+
+  [data-print-sheet],
+  [data-print-sheet] * {
+    visibility: visible;
+  }
+
+  [data-print-sheet] {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: var(--print-width);
+    color: #000;
+  }
+
+  .print\:hidden {
+    display: none !important;
+  }
+}

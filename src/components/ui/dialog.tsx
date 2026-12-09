@@ -7,8 +7,26 @@ import { cn } from "cn"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 
-function Dialog({ ...props }: DialogPrimitive.Root.Props) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />
+// Closing a dialog is an explicit act here. These dialogs hold typed form data,
+// so a stray click on the overlay or an accidental Escape must not throw the work
+// away: dismissal happens through Cancel, the close button, or a saved submit.
+// Any caller can opt back in with disablePointerDismissal={false}.
+function Dialog({
+  disablePointerDismissal = true,
+  onOpenChange,
+  ...props
+}: DialogPrimitive.Root.Props) {
+  return (
+    <DialogPrimitive.Root
+      data-slot="dialog"
+      disablePointerDismissal={disablePointerDismissal}
+      onOpenChange={(next, details) => {
+        if (!next && details.reason === 'escape-key') return
+        onOpenChange?.(next, details)
+      }}
+      {...props}
+    />
+  )
 }
 
 function DialogTrigger({ ...props }: DialogPrimitive.Trigger.Props) {

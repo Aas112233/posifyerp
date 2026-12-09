@@ -13,6 +13,7 @@ import {
   periodsStore,
   customerReceiptsStore,
 } from "@/lib/data/collections";
+import { defaultPaymentType, paymentTypeItems } from "@/lib/data/payment-types";
 import type { JournalEntryRow, AccountRow, CashAccountRow, OwnerLoanRow, FixedAssetRow, BankLineRow, PeriodRow } from "@/types";
 
 const accountItems = () => accountsStore.get().map((a) => ({ value: a.id, label: `${a.code} · ${a.name}` }));
@@ -150,9 +151,9 @@ export function CustomerReceiptForm() {
       schema={z.object({
         customerName: z.string().min(2, "Pick a customer"),
         amount: z.coerce.number().positive("Amount required"),
-        method: z.enum(["Cash", "Card", "Mobile Money", "Bank transfer"]),
+        method: z.string().min(1, "Pick a method"),
       })}
-      defaultValues={{}}
+      defaultValues={{ method: defaultPaymentType({ usage: "sale" })?.value ?? "" }}
       onSubmit={(values) => {
         customerReceiptsStore.add({
           ref: `RCP-${String(32 + customerReceiptsStore.get().length).padStart(4, "0")}`,
@@ -179,7 +180,7 @@ export function CustomerReceiptForm() {
               control={control}
               name="method"
               label="Method"
-              items={["Cash", "Card", "Mobile Money", "Bank transfer"].map((m) => ({ value: m, label: m }))}
+              items={paymentTypeItems({ usage: "sale" })}
             />
           </div>
         </>

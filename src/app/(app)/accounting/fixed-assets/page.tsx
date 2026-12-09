@@ -32,6 +32,7 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.category}`}
       columns={columns}
       rows={assets}
+      collection={fixedAssetsStore}
       action={<FixedAssetForm />}
     />
   );

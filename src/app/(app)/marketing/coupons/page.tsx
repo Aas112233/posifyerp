@@ -32,7 +32,9 @@ export default function Page() {
       searchKeys={(r) => `${r.code} ${r.type}`}
       columns={columns}
       rows={coupons}
+      collection={couponsStore}
       action={<CouponForm />}
+      editWithForm
     />
   );
 }

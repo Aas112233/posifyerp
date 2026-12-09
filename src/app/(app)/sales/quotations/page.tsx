@@ -27,6 +27,7 @@ export default function Page() {
       searchKeys={(r) => `${r.receiptNo} ${r.customerName}`}
       columns={columns}
       rows={quotations}
+      collection={quotationsStore}
       action={<QuotationForm />}
     />
   );

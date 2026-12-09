@@ -25,6 +25,7 @@ export default function Page() {
       searchKeys={(r) => `${r.kind} ${r.note}`}
       columns={columns}
       rows={loans}
+      collection={ownerLoansStore}
       action={<OwnerLoanForm />}
     />
   );

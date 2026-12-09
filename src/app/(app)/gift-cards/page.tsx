@@ -31,7 +31,9 @@ export default function Page() {
       searchKeys={(r) => `${r.code} ${r.issuedTo}`}
       columns={columns}
       rows={cards}
+      collection={giftCardsStore}
       action={<GiftCardForm />}
+      editWithForm
     />
   );
 }

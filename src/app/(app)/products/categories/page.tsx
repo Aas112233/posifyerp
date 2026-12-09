@@ -23,7 +23,9 @@ export default function Page() {
       searchKeys={(r) => r.name}
       columns={columns}
       rows={rows}
+      collection={categoriesStore}
       action={<CategoryForm />}
+      editWithForm
     />
   );
 }

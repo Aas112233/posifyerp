@@ -27,7 +27,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.phone} ${r.email ?? ""} ${r.groupName}`}
       columns={columns}
       rows={customers}
+      collection={customersStore}
       action={<CustomerForm />}
+      editWithForm
     />
   );
 }

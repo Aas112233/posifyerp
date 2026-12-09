@@ -1,7 +1,7 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import { expensesStore } from "@/lib/data/collections";
 import type { Expense } from "@/types";
@@ -16,13 +16,23 @@ const expenseSchema = z.object({
   paidFrom: z.string().min(1, "Pick where it was paid from"),
 });
 
-export function ExpenseForm() {
+export function ExpenseForm(props: EditableFormProps<Expense> = {}) {
   return (
     <FormDialog
       trigger="Record expense"
       title="Record expense"
       description="Money going out of the business."
       submitLabel="Save expense"
+      collection={expensesStore}
+      // Date, who recorded it and its state are set when it is created and are
+      // not editable here, so the update leaves them on the row untouched.
+      toRecord={(values) => ({
+        categoryName: values.categoryName,
+        description: values.description,
+        amount: values.amount,
+        paidFrom: values.paidFrom,
+      })}
+      {...props}
       schema={expenseSchema}
       defaultValues={{}}
       onSubmit={(values) => {

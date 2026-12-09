@@ -30,6 +30,7 @@ export default function Page() {
       searchKeys={(r) => `${r.account} ${r.kind}`}
       columns={columns}
       rows={accounts}
+      collection={cashAccountsStore}
       action={<CashTransferForm />}
     />
   );

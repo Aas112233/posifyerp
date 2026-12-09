@@ -1,18 +1,26 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, TextAreaInput, SelectInput } from "@/components/shared/form-field";
 import { campaignsStore, messageTemplatesStore, couponsStore, promotionsStore } from "@/lib/data/collections";
 import type { CampaignRow, TemplateRow, CouponRow, PromotionRow } from "@/types";
 
-export function CampaignForm() {
+export function CampaignForm(props: EditableFormProps<CampaignRow> = {}) {
   return (
     <FormDialog
       trigger="New campaign"
       title="New campaign"
       description="Send a message to a group of customers."
       submitLabel="Create campaign"
+      collection={campaignsStore}
+      // Sent/opened counts and the send state are written when it goes out.
+      toRecord={(values) => ({
+        name: values.name,
+        channel: values.channel,
+        audience: values.audience,
+      })}
+      {...props}
       schema={z.object({
         name: z.string().min(2, "Name is required"),
         channel: z.enum(["SMS", "Email", "WhatsApp", "Push"]),
@@ -53,13 +61,20 @@ export function CampaignForm() {
   );
 }
 
-export function TemplateForm() {
+export function TemplateForm(props: EditableFormProps<TemplateRow> = {}) {
   return (
     <FormDialog
       trigger="New template"
       title="New message template"
       description="Use {{name}}, {{amount}}, {{ref}} as variables."
       submitLabel="Create template"
+      collection={messageTemplatesStore}
+      toRecord={(values) => ({
+        name: values.name,
+        channel: values.channel,
+        body: values.body,
+      })}
+      {...props}
       schema={z.object({
         name: z.string().min(2, "Name is required"),
         channel: z.enum(["SMS", "Email", "WhatsApp", "Push"]),
@@ -92,13 +107,30 @@ export function TemplateForm() {
   );
 }
 
-export function CouponForm() {
+export function CouponForm(props: EditableFormProps<CouponRow> = {}) {
   return (
     <FormDialog
       trigger="New coupon"
       title="New coupon"
       description="A discount code customers can use at the till."
       submitLabel="Create coupon"
+      collection={couponsStore}
+      toRecord={(values) => ({
+        code: values.code,
+        type: values.type,
+        // The row stores the amount the way it is displayed: "10%" or "25.00".
+        value: values.type === "Percent" ? `${values.value}%` : values.value.toFixed(2),
+        limit: values.limit ?? 100,
+      })}
+      fromRecord={(record) => {
+        const stored = String(record.value ?? "");
+        const percent = stored.endsWith("%");
+        return {
+          type: percent ? ("Percent" as const) : ("Fixed" as const),
+          value: Number(stored.replace("%", "")) || 0,
+        };
+      }}
+      {...props}
       schema={z.object({
         code: z.string().min(3, "Code required").regex(/^[A-Z0-9]+$/, "Use capitals and numbers only"),
         type: z.enum(["Percent", "Fixed"]),
@@ -138,13 +170,20 @@ export function CouponForm() {
   );
 }
 
-export function PromotionForm() {
+export function PromotionForm(props: EditableFormProps<PromotionRow> = {}) {
   return (
     <FormDialog
       trigger="New promotion"
       title="New promotion"
       description="Automatic discounts by time, bundle or category."
       submitLabel="Create promotion"
+      collection={promotionsStore}
+      toRecord={(values) => ({
+        name: values.name,
+        kind: values.kind,
+        when: values.when,
+      })}
+      {...props}
       schema={z.object({
         name: z.string().min(2, "Name is required"),
         kind: z.enum(["Time-based discount", "Bundle deal", "Category discount"]),

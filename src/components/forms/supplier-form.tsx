@@ -1,7 +1,7 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import { suppliersStore } from "@/lib/data/collections";
 import type { Supplier } from "@/types";
@@ -12,13 +12,22 @@ const supplierSchema = z.object({
   email: z.string().email("Not a valid email").optional().or(z.literal("")),
 });
 
-export function SupplierForm() {
+export function SupplierForm(props: EditableFormProps<Supplier> = {}) {
   return (
     <FormDialog
       trigger="New supplier"
       title="New supplier"
       description="Who you buy from."
       submitLabel="Create supplier"
+      collection={suppliersStore}
+      // Balance and product count come from the purchasing screens, so an edit
+      // leaves them on the row.
+      toRecord={(values) => ({
+        name: values.name,
+        phone: values.phone ?? "",
+        email: values.email || "",
+      })}
+      {...props}
       schema={supplierSchema}
       defaultValues={{}}
       onSubmit={(values) => {

@@ -1,6 +1,23 @@
 export { cn } from "cn";
 
-export function formatCurrency(amount: number, currency = "USD") {
+/**
+ * The currency every money formatter uses unless a call passes one explicitly.
+ * A plain module variable, not a store: this file is imported by server
+ * components too, and the formatters must stay callable from anywhere.
+ * Settings → General updates it through app-settings.setCurrency, and the app
+ * layout re-keys its content on change so every amount re-renders.
+ */
+let activeCurrency = "USD";
+
+export function getActiveCurrency() {
+  return activeCurrency;
+}
+
+export function setActiveCurrency(code: string) {
+  activeCurrency = code;
+}
+
+export function formatCurrency(amount: number, currency = getActiveCurrency()) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
@@ -8,7 +25,7 @@ export function formatCurrency(amount: number, currency = "USD") {
   }).format(amount);
 }
 
-export function formatCompact(amount: number, currency = "USD") {
+export function formatCompact(amount: number, currency = getActiveCurrency()) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
@@ -17,7 +34,7 @@ export function formatCompact(amount: number, currency = "USD") {
   }).format(amount);
 }
 
-export function formatCurrencyCompact(amount: number, currency = "USD", digits = 0) {
+export function formatCurrencyCompact(amount: number, currency = getActiveCurrency(), digits = 0) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,

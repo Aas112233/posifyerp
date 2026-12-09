@@ -22,7 +22,9 @@ export default function Page() {
       searchKeys={(r) => r.name}
       columns={columns}
       rows={rows}
+      collection={brandsStore}
       action={<BrandForm />}
+      editWithForm
     />
   );
 }

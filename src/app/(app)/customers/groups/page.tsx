@@ -22,7 +22,9 @@ export default function Page() {
       searchKeys={(r) => r.groupName}
       columns={columns}
       rows={groups}
+      collection={customerGroupsStore}
       action={<CustomerGroupForm />}
+      editWithForm
     />
   );
 }

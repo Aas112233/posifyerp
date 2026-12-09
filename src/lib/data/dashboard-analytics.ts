@@ -1,4 +1,5 @@
-import { branches, lowStockRows, recentTransactions, registers } from "./mock";
+import { branchesStore } from "./collections";
+import { lowStockRows, recentTransactions, registers } from "./mock";
 
 // ---------------------------------------------------------------------------
 // Dashboard analytics
@@ -584,7 +585,7 @@ export function buildDashboardSnapshot(branch: BranchKey, range: RangeKey): Dash
     timeZone: "UTC",
   });
 
-  const branchRows: BranchRow[] = branches.map((branchInfo) => {
+  const branchRows: BranchRow[] = branchesStore.get().map((branchInfo) => {
     const records = (BRANCH_HISTORY[branchInfo.id] ?? []).slice(-days);
     const prevRecords = (BRANCH_HISTORY[branchInfo.id] ?? []).slice(-days * 2, -days);
     const stats = aggregate(records);
@@ -691,7 +692,7 @@ export function buildDashboardSnapshot(branch: BranchKey, range: RangeKey): Dash
 
   const base: Omit<DashboardSnapshot, "insights"> = {
     branch,
-    branchLabel: branch === "all" ? "All branches" : branches.find((item) => item.id === branch)?.name ?? "All branches",
+    branchLabel: branch === "all" ? "All branches" : branchesStore.get().find((item) => item.id === branch)?.name ?? "All branches",
     range,
     rangeLabel: meta.label,
     days,

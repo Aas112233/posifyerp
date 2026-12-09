@@ -31,6 +31,7 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.branchName} ${r.openedBy}`}
       columns={columns}
       rows={registers}
+      collection={registersStore}
       action={<OpenRegisterForm />}
     />
   );

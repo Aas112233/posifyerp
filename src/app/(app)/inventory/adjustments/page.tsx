@@ -28,6 +28,7 @@ export default function Page() {
       searchKeys={(r) => `${r.reference} ${r.productName}`}
       columns={columns}
       rows={rows}
+      collection={adjustmentsStore}
       action={<AdjustmentForm />}
     />
   );

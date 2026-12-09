@@ -12,6 +12,8 @@ import {
   categories,
   brands,
   units,
+  branches,
+  paymentTypes,
   stockItems,
   stockMovements,
   purchaseOrders,
@@ -44,8 +46,11 @@ import type {
   ClaimRow,
   PayRunRow,
   SupplierPaymentRow,
+  PurchaseInvoice,
   Sale,
   CustomerReceiptRow,
+  RecipeRow,
+  ProductionOrder,
 } from "@/types";
 
 // ---- Catalog ----
@@ -92,15 +97,39 @@ export const returnsStore = createCollection<Sale>(sales.filter((s) => s.status 
 export const registersStore = createCollection(registers);
 
 // ---- Inventory ----
+export const branchesStore = createCollection(branches);
 export const stockStore = createCollection(stockItems);
 export const adjustmentsStore = createCollection(stockMovements.filter((m) => m.type === "adjustment"));
 export const transfersStore = createCollection(stockMovements.filter((m) => m.type === "transfer_in" || m.type === "transfer_out"));
 export const countsStore = createCollection(stockItems.slice(0, 8));
 export const openingStore = createCollection(stockItems);
+export const movementsStore = createCollection(stockMovements);
 
 // ---- Purchases ----
 export const purchaseOrdersStore = createCollection(purchaseOrders);
-export const goodsReceiptsStore = createCollection(purchaseOrders.filter((p) => p.status === "received" || p.status === "partially_received"));
+export const purchaseInvoicesStore = createCollection<PurchaseInvoice>(
+  purchaseOrders
+    .filter((p) => p.status === "received" || p.status === "partially_received")
+    .map((p, i) => ({
+      id: p.id,
+      invoiceNo: `PINV-2026-${String(1010 + i).padStart(4, "0")}`,
+      poNo: p.orderNo,
+      supplierName: p.supplierName,
+      branchName: p.branchName,
+      at: p.expectedAt || p.at,
+      dueAt: p.dueAt,
+      lines: p.lines,
+      total: p.total,
+      subtotal: p.subtotal,
+      discount: p.discount,
+      taxRate: p.taxRate,
+      tax: p.tax,
+      freight: p.freight,
+      paid: 0,
+      status: "open" as const,
+      notes: p.notes,
+    })),
+);
 export const supplierBillsStore = createCollection(supplierBills);
 export const supplierPaymentsStore = createCollection<SupplierPaymentRow>(
   supplierBills
@@ -108,6 +137,96 @@ export const supplierPaymentsStore = createCollection<SupplierPaymentRow>(
     .map((b) => ({ id: `sp-${b.id}`, billNo: b.billNo, supplierName: b.supplierName, amount: b.paid, method: "Bank transfer", paidAt: b.at }))
 );
 export const purchaseReturnsStore = createCollection(purchaseOrders.slice(0, 6));
+
+// ---- Production ----
+function seedRecipe(
+  id: string,
+  productId: string,
+  yieldQuantity: number,
+  components: { productId: string; quantity: number }[],
+): RecipeRow {
+  const finished = products.find((p) => p.id === productId)!;
+  const lines = components.map((c) => {
+    const material = products.find((p) => p.id === c.productId);
+    return {
+      ...c,
+      productName: material?.name ?? "",
+      unitName: material?.unitName ?? "",
+    };
+  });
+  const batchCost = lines.reduce(
+    (sum, c) => sum + c.quantity * (products.find((p) => p.id === c.productId)?.cost ?? 0),
+    0,
+  );
+  return {
+    id,
+    productId,
+    productName: finished.name,
+    sku: finished.sku,
+    unitName: finished.unitName,
+    yieldQuantity,
+    components: lines,
+    cost: Math.round((batchCost / yieldQuantity) * 100) / 100,
+    status: "active",
+  };
+}
+
+export const recipesStore = createCollection<RecipeRow>([
+  seedRecipe("rc-1", "p-8", 12, [
+    { productId: "rm-1", quantity: 6 },
+    { productId: "rm-2", quantity: 0.5 },
+    { productId: "rm-5", quantity: 0.2 },
+    { productId: "rm-4", quantity: 1 },
+  ]),
+  seedRecipe("rc-2", "p-6", 10, [
+    { productId: "rm-2", quantity: 4 },
+    { productId: "rm-3", quantity: 3 },
+    { productId: "rm-5", quantity: 0.1 },
+  ]),
+  seedRecipe("rc-3", "p-17", 24, [{ productId: "rm-3", quantity: 18 }]),
+]);
+
+function seedOrder(
+  n: number,
+  productId: string,
+  quantity: number,
+  wastage: number,
+  fromBranchId: string,
+  toBranchId: string,
+  status: ProductionOrder["status"],
+  daysAgo: number,
+): ProductionOrder {
+  const p = products.find((x) => x.id === productId)!;
+  const recipe = recipesStore.get().find((r) => r.productId === productId);
+  const from = branches.find((b) => b.id === fromBranchId)!;
+  const to = branches.find((b) => b.id === toBranchId)!;
+  return {
+    id: `mo-${n}`,
+    reference: `MO-${1000 + n}`,
+    at: new Date(Date.now() - daysAgo * 86400_000).toISOString(),
+    productId,
+    productName: p.name,
+    sku: p.sku,
+    unitName: p.unitName,
+    quantity,
+    wastage,
+    fromBranchId,
+    fromBranchName: from.name,
+    toBranchId,
+    toBranchName: to.name,
+    cost: Math.round((recipe?.cost ?? p.cost) * (quantity + wastage) * 100) / 100,
+    status,
+    staffName: "Demo Owner",
+  };
+}
+
+export const productionOrdersStore = createCollection<ProductionOrder>([
+  seedOrder(1, "p-8", 24, 2, "br-1", "br-1", "completed", 2),
+  seedOrder(2, "p-6", 10, 0, "br-1", "br-1", "completed", 1),
+  seedOrder(3, "p-8", 36, 3, "br-1", "br-2", "in_progress", 0),
+  seedOrder(4, "p-17", 48, 1, "br-1", "br-1", "draft", 0),
+  seedOrder(5, "p-6", 10, 0, "br-2", "br-2", "cancelled", 3),
+]);
 
 // ---- Accounting ----
 export const expensesStore = createCollection(expenses);
@@ -132,6 +251,9 @@ export const cashAccountsStore = createCollection<CashAccountRow>([
   { id: "cb-3", account: "Mobile wallet", kind: "Wallet", balance: 3250.4 },
   { id: "cb-4", account: "In transit to bank", kind: "Transit", balance: -100 },
 ]);
+// Tender types. Records store the name, so this is the list every "how was this
+// paid?" picker in the app draws from.
+export const paymentTypesStore = createCollection(paymentTypes);
 export const ownerLoansStore = createCollection<OwnerLoanRow>([
   { id: "ol-1", date: "2026-01-15", kind: "Owner put money in", amount: 50000, note: "Initial capital" },
   { id: "ol-2", date: "2026-06-02", kind: "Owner took money out", amount: 12000, note: "Quarterly drawing" },
@@ -150,7 +272,7 @@ export const bankLinesStore = createCollection<BankLineRow>([
 export const customerReceiptsStore = createCollection<CustomerReceiptRow>([
   { id: "r-1", ref: "RCP-0031", date: "Dec 8", customer: "Amara Alemu", method: "Cash", amount: 200, status: "paid" },
   { id: "r-2", ref: "RCP-0030", date: "Dec 7", customer: "Bekele Haile", method: "Bank transfer", amount: 6354, status: "paid" },
-  { id: "r-3", ref: "RCP-0029", date: "Dec 6", customer: "Chaltu Kebede", method: "Mobile Money", amount: 480.5, status: "paid" },
+  { id: "r-3", ref: "RCP-0029", date: "Dec 6", customer: "Chaltu Kebede", method: "Mobile money", amount: 480.5, status: "paid" },
   { id: "r-4", ref: "RCP-0028", date: "Dec 6", customer: "Desta Gebre", method: "Cash", amount: 1200, status: "pending" },
 ]);
 export const periodsStore = createCollection<PeriodRow>([

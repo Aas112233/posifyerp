@@ -34,6 +34,7 @@ export default function Page() {
       searchKeys={(r) => `${r.entry} ${r.debit} ${r.credit}`}
       columns={columns}
       rows={entries}
+      collection={journalEntriesStore}
       action={<JournalEntryForm />}
     />
   );

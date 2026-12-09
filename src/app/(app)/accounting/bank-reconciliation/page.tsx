@@ -32,6 +32,7 @@ export default function Page() {
       searchKeys={(r) => r.description}
       columns={columns}
       rows={lines}
+      collection={bankLinesStore}
       action={<BankLineForm />}
     />
   );

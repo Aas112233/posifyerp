@@ -1,21 +1,23 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
-import { TextInput, SelectInput } from "@/components/shared/form-field";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
+import { SwitchInput, TextInput, SelectInput } from "@/components/shared/form-field";
+import { ProductPickerInput } from "@/components/shared/product-picker";
 import {
   adjustmentsStore,
+  branchesStore,
   transfersStore,
   countsStore,
   openingStore,
   stockStore,
   productsStore,
 } from "@/lib/data/collections";
-import { branches } from "@/lib/data/mock";
-import type { StockMovement, StockItem } from "@/types";
+import type { Branch, StockMovement, StockItem } from "@/types";
 
-const branchItems = branches.map((b) => ({ value: b.id, label: b.name }));
-const productItems = () => productsStore.get().map((p) => ({ value: p.id, label: p.name }));
+// Read through the store, not the frozen mock array, so a warehouse created on
+// the Warehouses screen shows up here.
+const branchItems = () => branchesStore.get().map((b) => ({ value: b.id, label: b.name }));
 
 function today() {
   return new Date().toISOString();
@@ -36,7 +38,7 @@ export function AdjustmentForm() {
       })}
       defaultValues={{}}
       onSubmit={(values) => {
-        const branch = branches.find((b) => b.id === values.branchId);
+        const branch = branchesStore.get().find((b) => b.id === values.branchId);
         const p = productsStore.get().find((x) => x.id === values.productId);
         adjustmentsStore.add({
           at: today(),
@@ -52,8 +54,8 @@ export function AdjustmentForm() {
     >
       {({ control }) => (
         <>
-          <SelectInput control={control} name="productId" label="Product" required items={productItems()} />
-          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems} />
+          <ProductPickerInput control={control} name="productId" label="Product" required purpose="stock" />
+          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems()} />
           <TextInput control={control} name="quantity" label="Quantity change (+/−)" type="number" required description="Use a negative number to remove stock" />
           <TextInput control={control} name="reason" label="Reason" required placeholder="e.g. Damaged on shelf" />
         </>
@@ -77,7 +79,7 @@ export function TransferForm() {
       }).refine((v) => v.fromBranchId !== v.toBranchId, { message: "Branches must differ", path: ["toBranchId"] })}
       defaultValues={{}}
       onSubmit={(values) => {
-        const from = branches.find((b) => b.id === values.fromBranchId);
+        const from = branchesStore.get().find((b) => b.id === values.fromBranchId);
         const p = productsStore.get().find((x) => x.id === values.productId);
         transfersStore.add({
           at: today(),
@@ -85,7 +87,7 @@ export function TransferForm() {
           productName: p?.name ?? "",
           sku: p?.sku ?? "",
           quantity: -values.quantity,
-          branchName: `${from?.name} → ${branches.find((b) => b.id === values.toBranchId)?.name}`,
+          branchName: `${from?.name} → ${branchesStore.get().find((b) => b.id === values.toBranchId)?.name}`,
           reference: `TRF-${1400 + transfersStore.get().length}`,
           staffName: "Demo Owner",
         } as StockMovement);
@@ -93,10 +95,10 @@ export function TransferForm() {
     >
       {({ control }) => (
         <>
-          <SelectInput control={control} name="productId" label="Product" required items={productItems()} />
+          <ProductPickerInput control={control} name="productId" label="Product" required purpose="stock" />
           <div className="grid grid-cols-2 gap-4">
-            <SelectInput control={control} name="fromBranchId" label="From" required items={branchItems} />
-            <SelectInput control={control} name="toBranchId" label="To" required items={branchItems} />
+            <SelectInput control={control} name="fromBranchId" label="From" required items={branchItems()} />
+            <SelectInput control={control} name="toBranchId" label="To" required items={branchItems()} />
           </div>
           <TextInput control={control} name="quantity" label="Quantity" type="number" required />
         </>
@@ -119,7 +121,7 @@ export function StockCountForm() {
       })}
       defaultValues={{}}
       onSubmit={(values) => {
-        const branch = branches.find((b) => b.id === values.branchId);
+        const branch = branchesStore.get().find((b) => b.id === values.branchId);
         const p = productsStore.get().find((x) => x.id === values.productId);
         const expected = p?.stock ?? 0;
         countsStore.add({
@@ -140,8 +142,8 @@ export function StockCountForm() {
     >
       {({ control }) => (
         <>
-          <SelectInput control={control} name="productId" label="Product" required items={productItems()} />
-          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems} />
+          <ProductPickerInput control={control} name="productId" label="Product" required purpose="stock" />
+          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems()} />
           <TextInput control={control} name="counted" label="Counted quantity" type="number" required />
         </>
       )}
@@ -163,7 +165,7 @@ export function OpeningStockForm() {
       })}
       defaultValues={{}}
       onSubmit={(values) => {
-        const branch = branches.find((b) => b.id === values.branchId);
+        const branch = branchesStore.get().find((b) => b.id === values.branchId);
         const p = productsStore.get().find((x) => x.id === values.productId);
         const row: StockItem = {
           id: `op-${p?.id ?? Date.now()}`,
@@ -184,9 +186,61 @@ export function OpeningStockForm() {
     >
       {({ control }) => (
         <>
-          <SelectInput control={control} name="productId" label="Product" required items={productItems()} />
-          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems} />
+          <ProductPickerInput control={control} name="productId" label="Product" required purpose="stock" />
+          <SelectInput control={control} name="branchId" label="Branch" required items={branchItems()} />
           <TextInput control={control} name="quantity" label="Opening quantity" type="number" required />
+        </>
+      )}
+    </FormDialog>
+  );
+}
+
+export function WarehouseForm(props: EditableFormProps<Branch> = {}) {
+  // One default location at a time, on both paths. The row being edited is left
+  // alone, otherwise saving it would clear the flag it is about to set.
+  const build = (values: { name: string; city: string; isDefault: boolean }) => {
+    if (values.isDefault) {
+      for (const branch of branchesStore.get()) {
+        if (branch.isDefault && branch.id !== props.record?.id) {
+          branchesStore.update(branch.id, { isDefault: false });
+        }
+      }
+    }
+    return { name: values.name, city: values.city, isDefault: values.isDefault };
+  };
+
+  return (
+    <FormDialog
+      trigger="New warehouse"
+      title="New warehouse"
+      description="A location that holds stock and runs registers."
+      submitLabel="Create warehouse"
+      successMessage="Warehouse created"
+      collection={branchesStore}
+      toRecord={build}
+      {...props}
+      schema={z.object({
+        name: z.string().min(2, "Name is required"),
+        city: z.string().min(2, "City is required"),
+        isDefault: z.boolean(),
+      })}
+      defaultValues={{ name: "", city: "", isDefault: false }}
+      onSubmit={(values) => {
+        branchesStore.add(build(values) satisfies Omit<Branch, "id">);
+      }}
+    >
+      {({ control }) => (
+        <>
+          <div className="grid grid-cols-2 gap-4">
+            <TextInput control={control} name="name" label="Warehouse name" required placeholder="e.g. Airport Warehouse" />
+            <TextInput control={control} name="city" label="City" required placeholder="e.g. Addis Ababa" />
+          </div>
+          <SwitchInput
+            control={control}
+            name="isDefault"
+            label="Default location"
+            description="Used by screens that have no location chosen yet."
+          />
         </>
       )}
     </FormDialog>

@@ -29,6 +29,7 @@ export default function Page() {
       searchKeys={(r) => `${r.orderNo} ${r.supplierName}`}
       columns={columns}
       rows={purchaseOrders}
+      collection={purchaseOrdersStore}
       action={<PurchaseOrderForm />}
     />
   );

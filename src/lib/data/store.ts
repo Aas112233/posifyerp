@@ -27,6 +27,14 @@ export function createCollection<T extends { id: string }>(seed: T[]) {
       items = items.map((it) => (it.id === id ? { ...it, ...patch } : it));
       emit();
     },
+    // Mirrors update()/add() so a table's Delete action has somewhere to write.
+    // Becomes a DELETE call + refetch when the backend lands.
+    remove(id: string) {
+      const next = items.filter((it) => it.id !== id);
+      if (next.length === items.length) return;
+      items = next;
+      emit();
+    },
     subscribe(listener: Listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -1,7 +1,6 @@
 "use client";
 
-import { Button } from "@/components/ui/button";
-import { PlusIcon } from "lucide-react";
+import { SalesInvoiceForm } from "@/components/forms/sales-forms";
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { sales } from "@/lib/data/mock";
@@ -29,12 +28,7 @@ export default function Page() {
       searchKeys={(r) => `${r.receiptNo} ${r.customerName} ${r.staffName} ${r.method}`}
       columns={columns}
       rows={sales}
-      action={
-        <Button render={<a href="/pos" />}>
-          <PlusIcon />
-          New sale
-        </Button>
-      }
+      action={<SalesInvoiceForm />}
     />
   );
 }

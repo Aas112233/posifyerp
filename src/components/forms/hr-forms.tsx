@@ -12,11 +12,13 @@ import {
   jobOpeningsStore,
   payRunsStore,
   attendanceStore,
+  branchesStore,
 } from "@/lib/data/collections";
-import { branches } from "@/lib/data/mock";
+import { allowanceFor, leaveYear, overlapsApproved, remainingAllowance } from "@/lib/data/hr";
 import type { StaffMember, LeaveRequest, ClaimRow, JobOpeningRow, PayRunRow, AttendanceEntry } from "@/types";
 
-const branchItems = branches.map((b) => ({ value: b.name, label: b.name }));
+// Read through the store so warehouses added on the Warehouses screen appear.
+const branchItems = () => branchesStore.get().map((b) => ({ value: b.name, label: b.name }));
 const roleItems = () => rolesStore.get().map((r) => ({ value: r.name, label: r.name }));
 const staffItems = () => staffStore.get().map((s) => ({ value: s.name, label: s.name }));
 
@@ -43,7 +45,7 @@ export function StaffInviteForm({ trigger = "Invite staff" }: { trigger?: string
           name: values.name,
           email: values.email,
           role: values.role,
-          branchId: branches.find((b) => b.name === values.branchName)?.id ?? "br-1",
+          branchId: branchesStore.get().find((b) => b.name === values.branchName)?.id ?? "br-1",
           status: "invited",
           createdAt: today(),
         } as Omit<StaffMember, "id">);
@@ -55,7 +57,7 @@ export function StaffInviteForm({ trigger = "Invite staff" }: { trigger?: string
           <TextInput control={control} name="email" label="Email" type="email" required />
           <div className="grid grid-cols-2 gap-4">
             <SelectInput control={control} name="role" label="Role" required items={roleItems()} />
-            <SelectInput control={control} name="branchName" label="Branch" required items={branchItems} />
+            <SelectInput control={control} name="branchName" label="Branch" required items={branchItems()} />
           </div>
         </>
       )}
@@ -126,20 +128,53 @@ function RoleFields({
   );
 }
 
+/**
+ * A leave request is only valid against what the person has left and what they
+ * already have booked — those two checks are what makes an approval mean
+ * something, so they run before the row is ever written.
+ */
+const leaveSchema = () =>
+  z
+    .object({
+      staffName: z.string().min(1, "Pick an employee"),
+      type: z.enum(["Annual", "Sick", "Unpaid", "Other"]),
+      from: z.string().min(1, "From date required"),
+      to: z.string().min(1, "To date required"),
+      days: z.coerce.number().positive("Days required"),
+      reason: z.string().optional(),
+    })
+    .superRefine((values, ctx) => {
+      if (values.to < values.from) {
+        ctx.addIssue({ code: "custom", path: ["to"], message: "End date is before the start date" });
+      }
+      const year = leaveYear(values.from);
+      if (values.type !== "Unpaid") {
+        const left = remainingAllowance(values.staffName, year);
+        if (values.days > left) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["days"],
+            message: `Only ${left} paid leave day${left === 1 ? "" : "s"} left in ${year} (${allowanceFor(values.staffName)} a year)`,
+          });
+        }
+      }
+      const clash = overlapsApproved(values.staffName, values.from, values.to);
+      if (clash) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["from"],
+          message: `Overlaps approved ${clash.type} leave already booked ${clash.from} → ${clash.to}`,
+        });
+      }
+    });
+
 export function LeaveForm() {
   return (
     <FormDialog
       trigger="Record leave"
       title="New leave request"
       submitLabel="Save request"
-      schema={z.object({
-        staffName: z.string().min(1, "Pick an employee"),
-        type: z.enum(["Annual", "Sick", "Unpaid", "Other"]),
-        from: z.string().min(1, "From date required"),
-        to: z.string().min(1, "To date required"),
-        days: z.coerce.number().positive("Days required"),
-        reason: z.string().optional(),
-      })}
+      schema={leaveSchema()}
       defaultValues={{}}
       onSubmit={(values) => {
         leaveStore.add({
@@ -270,7 +305,7 @@ export function JobOpeningForm() {
       {({ control }) => (
         <>
           <TextInput control={control} name="title" label="Job title" required />
-          <SelectInput control={control} name="branchName" label="Branch" required items={branchItems} />
+          <SelectInput control={control} name="branchName" label="Branch" required items={branchItems()} />
         </>
       )}
     </FormDialog>

@@ -34,6 +34,7 @@ export default function Page() {
       searchKeys={(r) => `${r.code} ${r.name} ${r.type}`}
       columns={columns}
       rows={accounts}
+      collection={accountsStore}
       action={<AccountForm />}
     />
   );

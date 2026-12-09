@@ -1,7 +1,8 @@
 "use client";
 
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
-import { stockMovements } from "@/lib/data/mock";
+import { movementsStore } from "@/lib/data/collections";
+import { useCollection } from "@/lib/data/store";
 import type { StockMovement } from "@/types";
 import { cn } from "@/lib/utils";
 
@@ -16,6 +17,7 @@ const columns: Column<StockMovement>[] = [
 ];
 
 export default function Page() {
+  const movements = useCollection(movementsStore);
   return (
     <DataTablePage
       title="Movements"
@@ -23,7 +25,7 @@ export default function Page() {
       searchPlaceholder="Search movement…"
       searchKeys={(r) => `${r.productName} ${r.reference} ${r.type}`}
       columns={columns}
-      rows={stockMovements}
+      rows={movements}
     />
   );
 }

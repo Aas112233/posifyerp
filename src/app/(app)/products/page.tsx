@@ -1,8 +1,10 @@
 "use client";
 
+import * as React from "react";
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { ProductForm } from "@/components/forms/product-form";
+import { ProductView } from "@/components/forms/product-view";
 import { productsStore } from "@/lib/data/collections";
 import { useCollection } from "@/lib/data/store";
 import type { Product } from "@/types";
@@ -21,15 +23,45 @@ const columns: Column<Product>[] = [
 
 export default function Page() {
   const products = useCollection(productsStore);
+  // Keying the mounted form by row id is what re-seeds the form's defaults, so
+  // switching straight from one product to another needs no reset effect.
+  const [editing, setEditing] = React.useState<Product | null>(null);
+  const [viewing, setViewing] = React.useState<Product | null>(null);
+
   return (
-    <DataTablePage
-      title="All Products"
-      description="Your catalog with prices, costs and stock levels."
-      searchPlaceholder="Search product or SKU…"
-      searchKeys={(r) => `${r.name} ${r.sku} ${r.categoryName} ${r.brandName}`}
-      columns={columns}
-      rows={products}
-      action={<ProductForm />}
-    />
+    <>
+      <DataTablePage
+        title="All Products"
+        description="Your catalog with prices, costs and stock levels."
+        searchPlaceholder="Search product or SKU…"
+        searchKeys={(r) => `${r.name} ${r.sku} ${r.categoryName} ${r.brandName}`}
+        columns={columns}
+        rows={products}
+        collection={productsStore}
+        action={<ProductForm />}
+        onEdit={(row) => setEditing(row)}
+        onView={(row) => setViewing(row)}
+      />
+      {editing && (
+        <ProductForm
+          key={editing.id}
+          product={editing}
+          open
+          onOpenChange={(next) => {
+            if (!next) setEditing(null);
+          }}
+        />
+      )}
+      {viewing && (
+        <ProductView
+          key={viewing.id}
+          product={viewing}
+          open
+          onOpenChange={(next) => {
+            if (!next) setViewing(null);
+          }}
+        />
+      )}
+    </>
   );
 }

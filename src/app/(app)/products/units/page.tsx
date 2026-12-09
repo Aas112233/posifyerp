@@ -22,7 +22,9 @@ export default function Page() {
       searchKeys={(r) => `${r.name} ${r.abbreviation}`}
       columns={columns}
       rows={rows}
+      collection={unitsStore}
       action={<UnitForm />}
+      editWithForm
     />
   );
 }

@@ -27,6 +27,7 @@ export default function Page() {
       columns={columns}
       action={<AttendanceFixForm />}
       rows={entries}
+      collection={attendanceStore}
     />
   );
 }

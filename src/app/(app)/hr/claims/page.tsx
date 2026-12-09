@@ -32,6 +32,7 @@ export default function Page() {
       searchKeys={(r) => `${r.who} ${r.title}`}
       columns={columns}
       rows={claims}
+      collection={claimsStore}
       action={<ClaimForm />}
     />
   );

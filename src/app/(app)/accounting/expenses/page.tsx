@@ -28,7 +28,9 @@ export default function Page() {
       searchKeys={(r) => `${r.categoryName} ${r.description} ${r.paidFrom}`}
       columns={columns}
       rows={expenses}
+      collection={expensesStore}
       action={<ExpenseForm />}
+      editWithForm
     />
   );
 }

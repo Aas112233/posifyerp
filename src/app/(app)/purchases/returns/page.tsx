@@ -25,6 +25,7 @@ export default function Page() {
       searchKeys={(r) => `${r.orderNo} ${r.supplierName}`}
       columns={columns}
       rows={returns}
+      collection={purchaseReturnsStore}
       action={<PurchaseReturnForm />}
     />
   );

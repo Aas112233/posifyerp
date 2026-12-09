@@ -1,7 +1,7 @@
 "use client";
 
 import { z } from "zod";
-import { FormDialog } from "@/components/shared/form-dialog";
+import { FormDialog, type EditableFormProps } from "@/components/shared/form-dialog";
 import { TextInput, SelectInput } from "@/components/shared/form-field";
 import { customersStore } from "@/lib/data/collections";
 import type { Customer } from "@/types";
@@ -14,13 +14,24 @@ const customerSchema = z.object({
   creditLimit: z.coerce.number().min(0).default(0),
 });
 
-export function CustomerForm() {
+export function CustomerForm(props: EditableFormProps<Customer> = {}) {
   return (
     <FormDialog
       trigger="New customer"
       title="New customer"
       description="Add someone to your loyalty and credit book."
       submitLabel="Create customer"
+      collection={customersStore}
+      // Due, points, spend and visits belong to the sale screens; the join date is
+      // set on creation. Editing changes only what this form asks for.
+      toRecord={(values) => ({
+        name: values.name,
+        phone: values.phone,
+        email: values.email || null,
+        groupName: values.groupName,
+        creditLimit: values.creditLimit ?? 0,
+      })}
+      {...props}
       schema={customerSchema}
       defaultValues={{ groupName: "Walk-in", creditLimit: 0 }}
       onSubmit={(values) => {

@@ -25,6 +25,8 @@ const statusMap: Record<string, Variant> = {
   in_stock: "success",
   low: "warning",
   out: "destructive",
+  // production
+  in_progress: "info",
   // products / staff
   active: "success",
   archived: "secondary",
