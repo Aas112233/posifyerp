@@ -46,6 +46,7 @@ import { cn } from "@/lib/utils";
 import { DIALOG_HEIGHTS, DIALOG_SIZES } from "@/components/shared/dialog-sizes";
 import { toast } from "sonner";
 import { describeUsages, type Usage } from "@/lib/data/relations";
+import { rowLabel, rowLabelKey } from "@/lib/row-label";
 import type { Column } from "@/components/shared/data-table-page";
 import type { Collection } from "@/lib/data/store";
 
@@ -90,6 +91,34 @@ function toEditableFields(row: Record<string, unknown>): EditField[] {
   return fields;
 }
 
+/**
+ * The record itself, quoted back before anything destructive. A title alone is not
+ * enough to act on: two products can share a name, and an id means nothing to the
+ * person holding the invoice. Rendered from the screen's own columns, so it can
+ * never disagree with the row the table is showing.
+ */
+function RecordDetails<T extends { id: string }>({
+  row,
+  columns,
+}: {
+  row: T;
+  columns: Column<T>[];
+}) {
+  if (columns.length === 0) return null;
+  return (
+    <dl className="grid gap-x-3 gap-y-1 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5 sm:grid-cols-[minmax(0,6.5rem)_1fr]">
+      {columns.map((col) => (
+        <React.Fragment key={col.key}>
+          <dt className="text-[11px] tracking-wide text-muted-foreground uppercase">
+            {col.header}
+          </dt>
+          <dd className="min-w-0 text-sm">{col.cell(row)}</dd>
+        </React.Fragment>
+      ))}
+    </dl>
+  );
+}
+
 export function RowActionsMenu<T extends { id: string }>({
   row,
   columns,
@@ -122,7 +151,13 @@ export function RowActionsMenu<T extends { id: string }>({
 
   const canEdit = Boolean(onEdit) || Boolean(collection);
   const canDelete = Boolean(onDelete) || Boolean(collection);
-  const label = name ?? "record";
+  // A screen that never named the row still gets a readable one: the fallback
+  // picks a real field and refuses surrogate keys, so no dialog says "p-2" again.
+  const label = name ?? rowLabel(row as unknown as Record<string, unknown>);
+  // The details panel repeats the title's field at worst, so drop that column and
+  // keep the four that actually distinguish the row.
+  const labelKey = rowLabelKey(row as unknown as Record<string, unknown>);
+  const detailColumns = columns.filter((col) => col.key !== labelKey).slice(0, 4);
 
   function openView() {
     if (onView) {
@@ -335,7 +370,10 @@ export function RowActionsMenu<T extends { id: string }>({
 
       {/* Delete — always confirmed */}
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
-        <AlertDialogContent>
+        {/* Scrollable: a confirmation whose Delete button falls off a short screen
+            is a confirmation the operator clicks without reading. Width is left to
+            the shared alert dialog so every prompt in the app matches. */}
+        <AlertDialogContent className="max-h-[85vh] overflow-y-auto">
           {blockers.length > 0 ? (
             <>
               <AlertDialogHeader>
@@ -345,6 +383,7 @@ export function RowActionsMenu<T extends { id: string }>({
                   longer exists. Reassign or delete those first.
                 </AlertDialogDescription>
               </AlertDialogHeader>
+              <RecordDetails row={row} columns={detailColumns} />
               <ul className="grid gap-1">
                 {blockers.map((usage) => (
                   <li
@@ -368,6 +407,7 @@ export function RowActionsMenu<T extends { id: string }>({
                   This removes the record from the list. It stays removed until the page reloads.
                 </AlertDialogDescription>
               </AlertDialogHeader>
+              <RecordDetails row={row} columns={detailColumns} />
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancel</AlertDialogCancel>
                 {/* AlertDialogAction is a plain Button here, so it does not close itself. */}

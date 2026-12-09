@@ -19,6 +19,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { RowActionsMenu, type RowAction } from "@/components/shared/row-actions";
 import { Pagination } from "@/components/shared/pagination";
 import { findUsages, type Usage } from "@/lib/data/relations";
+import { labelOfRow } from "@/lib/row-label";
 import type { Collection } from "@/lib/data/store";
 import { cn } from "@/lib/utils";
 
@@ -31,14 +32,9 @@ export type Column<T> = {
   sortValue?: (row: T) => string | number;
 };
 
-// Domain rows lead with their human name (productName, receiptNo, …), so the
-// first string field is a sensible label without every screen naming one.
-function defaultRowLabel(row: { id: string }): string {
-  for (const value of Object.values(row)) {
-    if (typeof value === "string" && value.trim() !== "") return value;
-  }
-  return "Record";
-}
+// Rows are named through the shared label rules (see src/lib/row-label.ts). The
+// first field on a row is its surrogate key, so a label picked here must never be
+// "the first string": dialogs used to read "p-2 is in use".
 
 export function DataTablePage<T extends { id: string }>({
   title,
@@ -85,7 +81,7 @@ export function DataTablePage<T extends { id: string }>({
   onDelete?: (row: T) => void;
   /** Extra entries for a row's action menu, after View/Edit. */
   rowActions?: (row: T) => RowAction<T>[];
-  /** Names the row in the dialog headings; falls back to `defaultRowLabel`. */
+  /** Names the row in the dialog headings; falls back to `labelOfRow`. */
   rowLabel?: (row: T) => string;
   /** Read-only report tables can drop the actions column entirely. */
   hideActions?: boolean;
@@ -142,7 +138,7 @@ export function DataTablePage<T extends { id: string }>({
   const rangeEnd = Math.min(currentPage * rowsPerPage, filtered.length);
   const pageSizeOptions = [...new Set([10, 20, 50, pageSize])].sort((a, b) => a - b);
 
-  const actionsName = (row: T) => rowLabel?.(row) ?? defaultRowLabel(row);
+  const actionsName = (row: T) => rowLabel?.(row) ?? labelOfRow(row);
 
   return (
     <div className="flex flex-col gap-4">
