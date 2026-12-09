@@ -30,6 +30,15 @@ import {
 } from "@/lib/data/collections";
 import { createCollection } from "@/lib/data/store";
 import { InventoryError, postStock, stockRowOf } from "@/lib/data/stock-posting";
+import { cardById, redeemGiftCard, refundToCard, spendableOf } from "@/lib/data/gift-cards";
+import {
+  earnForSale,
+  loyaltySettings,
+  pointsForSale,
+  redeemPoints,
+  redeemablePointsFor,
+  reverseLoyaltyForVoid,
+} from "@/lib/data/loyalty";
 
 const round3 = (value: number) => Math.round(value * 1000) / 1000;
 import type {
@@ -43,6 +52,7 @@ import type {
   Register,
   Sale,
   SaleLine,
+  SaleTender,
 } from "@/types";
 
 const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
@@ -686,7 +696,76 @@ export type PosSaleInput = {
   customerName: string;
   cashierName: string;
   method: string;
+  /** Set whenever the sale belongs to somebody, which loyalty always does. */
+  customerId?: string;
+  /**
+   * How the total was paid when it was paid with more than one thing — a card
+   * and cash, points and a card, and so on. Omitted means `method` for the whole
+   * total, which is how every till worked before stored value existed, so the
+   * seeded history and the simple paths keep reading correctly.
+   */
+  tenders?: SaleTender[];
 };
+
+/** The money in a tender plan that is physical cash, and so belongs in the drawer. */
+function cashOf(tenders: SaleTender[] | undefined, fallbackMethod: string, total: number): number {
+  if (!tenders?.length) return isCashMethod(fallbackMethod) ? total : 0;
+  return round2(
+    tenders
+      .filter((t) => !t.giftCardId && (t.points ?? 0) === 0 && isCashMethod(t.method))
+      .reduce((sum, t) => sum + t.amount, 0),
+  );
+}
+
+/** A tender plan's points, if it has one. */
+const pointsInPlan = (tenders?: SaleTender[]) => tenders?.find((t) => (t.points ?? 0) > 0)?.points ?? 0;
+
+/**
+ * Everything about the money that must be true before a sale is written.
+ *
+ * Checked here, in full, and before the first write: a card that turns out to be
+ * short after the sale row exists would leave the customer holding a receipt for
+ * a payment that never happened, and the till holding no way to unsell it.
+ */
+export function assertTenders(totals: PosTotals, tenders: SaleTender[] | undefined, customerId?: string) {
+  if (!tenders?.length) return;
+
+  const paid = round2(tenders.reduce((sum, t) => sum + t.amount, 0));
+  if (Math.abs(paid - totals.total) > 0.005) {
+    throw new InventoryError(`The payments add up to ${paid.toFixed(2)}, but the sale is ${totals.total.toFixed(2)}.`);
+  }
+
+  for (const tender of tenders) {
+    if (tender.amount <= 0) throw new InventoryError("A payment has to be for more than nothing.");
+    if (tender.giftCardId) {
+      const card = cardById(tender.giftCardId);
+      if (!card) throw new InventoryError("That gift card is no longer in the app — nothing was sold.");
+      const spendable = spendableOf(card);
+      if (tender.amount > spendable) {
+        throw new InventoryError(
+          `${card.code} can pay ${spendable.toFixed(2)}, not ${tender.amount.toFixed(2)} — split the rest across another tender.`,
+        );
+      }
+      continue;
+    }
+    const points = tender.points ?? 0;
+    if (points > 0) {
+      if (!customerId) throw new InventoryError("Points need a customer on the sale before they can be spent.");
+      const settings = loyaltySettings();
+      if (points < settings.minPointsToRedeem) {
+        throw new InventoryError(`The minimum redemption is ${settings.minPointsToRedeem} points.`);
+      }
+      const allowed = redeemablePointsFor(customerId, totals.total);
+      if (points > allowed) {
+        throw new InventoryError(
+          allowed <= 0
+            ? "There are no points to spend on a sale this size."
+            : `Only ${allowed} points can come off a sale of ${totals.total.toFixed(2)}.`,
+        );
+      }
+    }
+  }
+}
 
 /**
  * Write the sale and move everything it touches, in one call: the sales row with
@@ -700,6 +779,13 @@ export function recordPosSale(input: PosSaleInput): Sale {
   // Fail before the first write: a sale that cannot be covered by stock must
   // not leave a row, a receipt number or a half-moved ledger behind.
   assertSaleStock(terminal, saleLines);
+  // Same rule for the money: card balances and point grants are checked here,
+  // while a refusal still costs nothing.
+  assertTenders(totals, input.tenders, input.customerId);
+  // Earned points are computed before the row exists so the sale can carry the
+  // number a later void has to take back.
+  const earn = input.customerId ? pointsForSale(saleLines, totals.total) : null;
+  const spend = pointsInPlan(input.tenders);
   const sale = salesStore.add({
     receiptNo: input.receiptNo,
     at: new Date().toISOString(),
@@ -722,10 +808,52 @@ export function recordPosSale(input: PosSaleInput): Sale {
     lineDiscount: totals.lineDiscount,
     taxRate: terminal.taxRate,
     tax: totals.tax,
+    customerId: input.customerId,
+    tenders: input.tenders,
+    pointsEarned: earn?.points,
+    pointsRedeemed: spend || undefined,
+    pointsValue: spend ? valueOfPoints(spend) : undefined,
   }) as Sale;
 
   postSaleStock(terminal, input.receiptNo, input.cashierName, saleLines, -1);
-  if (isCashMethod(input.method)) recordCashSale(terminal, totals.total);
+
+  // Nothing below this point can reasonably fail: the balances were checked above,
+  // so spending them here cannot half-apply a payment.
+  for (const tender of input.tenders ?? []) {
+    if (tender.giftCardId) {
+      redeemGiftCard({
+        cardId: tender.giftCardId,
+        amount: tender.amount,
+        actor: input.cashierName,
+        receiptNo: input.receiptNo,
+        terminalId: terminal.id,
+      });
+    } else if ((tender.points ?? 0) > 0 && input.customerId) {
+      redeemPoints({
+        customerId: input.customerId,
+        points: tender.points ?? 0,
+        actor: input.cashierName,
+        receiptNo: input.receiptNo,
+        terminalId: terminal.id,
+      });
+    }
+  }
+
+  // Only the cash share of the plan belongs in the drawer. A gift card was paid
+  // for when it was issued, and points were never money at all — counting either
+  // here would double the takings and break the shift count.
+  const cash = cashOf(input.tenders, input.method, totals.total);
+  if (cash > 0) recordCashSale(terminal, cash);
+
+  if (earn?.points && input.customerId) {
+    earnForSale({
+      customerId: input.customerId,
+      points: earn.points,
+      actor: input.cashierName,
+      receiptNo: input.receiptNo,
+      terminalId: terminal.id,
+    });
+  }
 
   logPosEvent({
     terminal,
@@ -733,9 +861,29 @@ export function recordPosSale(input: PosSaleInput): Sale {
     actor: input.cashierName,
     amount: totals.total,
     reference: input.receiptNo,
-    detail: `${lines.length} line${lines.length === 1 ? "" : "s"} · ${input.method} · ${input.customerName}`,
+    detail: [
+      `${lines.length} line${lines.length === 1 ? "" : "s"}`,
+      tenderSummary(input.tenders, input.method),
+      input.customerName,
+      earn?.points ? `+${earn.points} pts` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
   });
   return sale;
+}
+
+/** What the payment panel put on the paper: one short line naming every tender. */
+function tenderSummary(tenders: SaleTender[] | undefined, fallback: string): string {
+  if (!tenders?.length) return fallback;
+  return tenders
+    .map((t) => (t.points ? `${t.points} pts` : `${t.giftCardId ? cardById(t.giftCardId)?.code ?? "card" : t.method} ${t.amount.toFixed(2)}`))
+    .join(" + ");
+}
+
+/** Points as money, read through the same setting the redemption path uses. */
+function valueOfPoints(points: number): number {
+  return round2(points * loyaltySettings().pointValue);
 }
 
 /**
@@ -770,7 +918,25 @@ export function voidPosSale(input: {
   if (sale.lines?.length) {
     postSaleStock(terminal, sale.receiptNo, input.actor, sale.lines, 1);
   }
-  if (isCashMethod(sale.method)) recordCashSale(terminal, -sale.total);
+  // Every tender goes back where it came from. A card gets its money returned to
+  // it rather than to the drawer — the customer paid with the card, and cash out
+  // of a till against a card purchase is a refund the shop never agreed to.
+  for (const tender of sale.tenders ?? []) {
+    if (tender.giftCardId) {
+      refundToCard({
+        cardId: tender.giftCardId,
+        amount: tender.amount,
+        actor: input.actor,
+        receiptNo: sale.receiptNo,
+        note: `Voided sale ${input.reason}`,
+      });
+    }
+  }
+  const cash = cashOf(sale.tenders, sale.method, sale.total);
+  if (cash > 0) recordCashSale(terminal, -cash);
+  // The points side of the same decision: what the sale gave comes off, what it
+  // spent goes back, so the customer is exactly where the receipt left them.
+  reverseLoyaltyForVoid(sale);
 
   logPosEvent({
     terminal,
@@ -785,6 +951,10 @@ export function voidPosSale(input: {
 
 /** Completed sales this counter took today, newest first — what a void can pick from. */
 export function todaysSalesFor(terminal: PosTerminal, rows: Sale[] = salesStore.get()): Sale[] {
+  // Read during render, so the clock cannot be touched while prerendering: Next
+  // would bake one day into the static HTML. The browser supplies the real date
+  // on its first render, and the list only ever feeds the void dialog.
+  if (typeof window === "undefined") return [];
   const today = new Date().toDateString();
   return rows
     .filter((s) => s.terminalId === terminal.id && new Date(s.at).toDateString() === today)

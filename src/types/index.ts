@@ -121,6 +121,14 @@ export type Product = {
   priceChannels?: ProductPriceChannel[];
   thresholds?: ProductThreshold[];
   tax?: ProductTax;
+  /**
+   * Loyalty override. `default` earns at the shop rate, `fixed` earns
+   * `loyaltyPoints` per unit sold, `none` earns nothing — the two levers a shop
+   * actually asks for: reward a margin-heavy line, mute a loss-leader.
+   * Absent reads as `default`, so the existing catalog is unaffected.
+   */
+  loyaltyMode?: "default" | "fixed" | "none";
+  loyaltyPoints?: number;
 };
 
 export type StockItem = {
@@ -221,6 +229,48 @@ export type Sale = {
   tax?: number;
   dueAt?: string;
   notes?: string;
+  /**
+   * The customer as an id. `customerName` is what a receipt prints and what the
+   * seeded history holds; two people can share a name, and loyalty is exactly
+   * the place where that stops being cosmetic. Same reasoning as `terminalId`
+   * above: the human string stays for the paper, the id does the work.
+   */
+  customerId?: string;
+  /**
+   * How the total was actually paid. A gift card plus cash plus points is one
+   * sale, and a single `method` string cannot say so — nor can it tell the
+   * drawer which part of the money was physical cash. `method` remains the
+   * summary every existing list, report and print sheet shows.
+   */
+  tenders?: SaleTender[];
+  /** Points this sale earned, kept so a void can take exactly that back. */
+  pointsEarned?: number;
+  /** Points spent on this sale and the money they were worth at the time. */
+  pointsRedeemed?: number;
+  pointsValue?: number;
+  /**
+   * Return rows only. `originalReceiptNo` links the return to the sale it
+   * refunds, so a second return sees what was already taken back; `restocked`
+   * records whether the goods physically went back on the shelf (a damaged
+   * refund does not add stock); `returnReason` keeps why.
+   */
+  originalReceiptNo?: string;
+  restocked?: boolean;
+  returnReason?: string;
+};
+
+/**
+ * One payment against a sale. `method` names a payment type for real money and
+ * the two internal tenders otherwise, so the till's "how was this paid?" panel
+ * is one list instead of three special cases.
+ */
+export type SaleTender = {
+  method: string;
+  amount: number;
+  /** Set when the money came off a particular stored-value card. */
+  giftCardId?: string;
+  /** Set when the tender was loyalty points, and how many were spent. */
+  points?: number;
 };
 
 export type SaleItem = {
@@ -264,6 +314,14 @@ export type PurchaseOrder = {
   freight?: number;
   dueAt?: string;
   notes?: string;
+  /**
+   * Return rows only: what physically left stock (so the ledger and the screen
+   * agree), which account or credit the value went to, and why the goods were
+   * sent back.
+   */
+  returnedItems?: { productId: string; productName: string; quantity: number; unitCost: number }[];
+  creditTo?: string;
+  returnReason?: string;
 };
 
 /**
@@ -313,6 +371,14 @@ export type AppSettings = {
   billNext: number;
   purchaseInvoicePrefix: string;
   purchaseInvoiceNext: number;
+  /**
+   * Gift card numbers come out of the same sequence machinery as the paper
+   * documents, because a card code has to be unique for the same reason an
+   * invoice number does: two cards reading GC-1004 means two people spending one
+   * balance.
+   */
+  giftCardPrefix: string;
+  giftCardNext: number;
   /** QTN-2026-0412 keeps the year in the middle; off gives QTN-0412. */
   useYear: boolean;
   /** 4 -> 0412. */
@@ -596,12 +662,134 @@ export type FollowUpRow = {
   status: string;
 };
 
+/**
+ * @deprecated The old gift-card row: a typed-in `balance` and a holder's name
+ * with no id behind it. Superseded by `GiftCard` + `GiftCardTxn`, where the
+ * balance is the sum of the ledger. Kept only while the screens migrate.
+ */
 export type GiftCardRow = {
   id: string;
   code: string;
   balance: number;
   issuedTo: string;
   status: string;
+};
+
+// ---- Gift cards & loyalty --------------------------------------------------
+//
+// A gift card balance and a points balance are both money the business owes: the
+// cash for a card has already been taken, and a point is a promise of a discount.
+// That is why neither is stored as a number anyone can type into a form. Each is
+// an append-only ledger, and the balance is derived from it, so that a void, a
+// partial refund, an expiry or an audit can answer the only question that matters
+// about a balance: what moved it, when, and who did it.
+
+/**
+ * `draft` is printed but not yet paid for or activated, so a till refuses it.
+ * `frozen` is a hold a manager lifts; `voided` is permanent, for a stolen or
+ * fraudulent card. `expired` and `exhausted` are never stored — they are read off
+ * the balance and the expiry date, because a card must stop working at midnight
+ * without anything having to run at midnight.
+ */
+export type GiftCardStatus = "draft" | "active" | "frozen" | "voided";
+
+/** What a ledger entry did to the card. */
+export type GiftCardTxnKind = "issue" | "reload" | "redeem" | "refund" | "adjust" | "close";
+
+/**
+ * One movement on a card. `balanceAfter` is stored rather than recomputed so a
+ * printed card statement shows the balance the customer was told at the time,
+ * even after later entries exist.
+ */
+export type GiftCardTxn = {
+  id: string;
+  cardId: string;
+  at: string;
+  kind: GiftCardTxnKind;
+  /** Money onto the card is positive, money off it negative. */
+  amount: number;
+  balanceAfter: number;
+  /** The sale the money came from or went to, so a statement links to a receipt. */
+  receiptNo?: string;
+  terminalId?: string;
+  branchId?: string;
+  /** Cashier or back-office user. Every entry has one: a balance shift with no name is a loss. */
+  actor: string;
+  note?: string;
+};
+
+export type GiftCard = {
+  id: string;
+  /** The number on the plastic. Unique, and issued from the document sequence. */
+  code: string;
+  /** Null for a card sold to nobody in particular — the walk-in gift card. */
+  customerId: string | null;
+  /** Held for the paper and for walk-ins, the way `Sale.customerName` does. */
+  customerName: string;
+  /** What was paid for it. Never changed: a reload is a ledger entry, not an edit. */
+  issuedAmount: number;
+  /** The currency the money was taken in, so a later change of app currency cannot rewrite history. */
+  currency: string;
+  issuedAt: string;
+  activatedAt: string | null;
+  /** Null means it never expires. */
+  expiresAt: string | null;
+  status: GiftCardStatus;
+  /** Whether more money may be added. A one-use promotional card says no. */
+  canReload: boolean;
+  note?: string;
+};
+
+/**
+ * How the shop gives points out. `pointsPerAmount` per `amountStep` of money is
+ * the "per amount" lever; a product's own `loyaltyMode`/`loyaltyPoints` is the
+ * "per item" lever, and it wins over this default for its own lines.
+ */
+export type LoyaltySettings = {
+  id: string;
+  enabled: boolean;
+  pointsPerAmount: number;
+  amountStep: number;
+  /** What one point is worth when it is taken off a bill. */
+  pointValue: number;
+  /** Points cannot be split, so say which way the remainder goes. */
+  earnRounding: "down" | "nearest" | "up";
+  /** 0 = points never expire. */
+  expiresAfterMonths: number;
+  /** Below this the picker offers nothing, so a till cannot shave 3 points. */
+  minPointsToRedeem: number;
+  /** Ceiling on how much of one sale's total points may pay for. */
+  maxPercentOfSale: number;
+  /** Redeeming needs the holder confirmed by PIN or name, not just "anyone at the till". */
+  requireAuthorisation: boolean;
+};
+
+/** `seed` is the opening figure; `expire` and `reversal` keep the maths honest later. */
+export type PointTxnKind = "seed" | "earn" | "redeem" | "adjust" | "expire" | "reversal";
+
+/**
+ * One movement on one customer's balance.
+ *
+ * `remaining` exists for one reason: expiry has to know which grant is getting
+ * old. Points spent are taken from the oldest grant first (FIFO), so an expiry
+ * sweep can still see what is left of each month's earning and burn only that.
+ */
+export type PointTxn = {
+  id: string;
+  customerId: string;
+  at: string;
+  kind: PointTxnKind;
+  /** Positive in, negative out. Always a whole number. */
+  points: number;
+  balanceAfter: number;
+  /** Earn entries only: the part of this grant not yet spent or expired. */
+  remaining?: number;
+  /** Earn entries only: when `remaining` dies. Null when points never expire. */
+  expiresAt?: string | null;
+  receiptNo?: string;
+  terminalId?: string;
+  actor: string;
+  note?: string;
 };
 
 export type CampaignRow = {

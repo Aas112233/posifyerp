@@ -37,7 +37,6 @@ import type {
   CustomerGroupRow,
   SegmentRow,
   FollowUpRow,
-  GiftCardRow,
   CampaignRow,
   TemplateRow,
   CouponRow,
@@ -322,8 +321,7 @@ export const promotionsStore = createCollection<PromotionRow>([
 ]);
 
 // ---- Gift cards ----
-export const giftCardsStore = createCollection<GiftCardRow>([
-  { id: "gc-1", code: "GC-8842-1001", balance: 50, issuedTo: "Walk-in Customer", status: "active" },
-  { id: "gc-2", code: "GC-8842-1002", balance: 12.5, issuedTo: "Rahel Gebre", status: "active" },
-  { id: "gc-3", code: "GC-8842-1003", balance: 0, issuedTo: "Amara Alemu", status: "inactive" },
-]);
+// Moved out of this file to lib/data/gift-cards.ts, where a card's balance is
+// the sum of its own ledger rather than a number a form typed in. Import
+// `giftCardStore` and `balanceOf` from there; this file no longer owns them, so
+// there is exactly one place a balance can come from.

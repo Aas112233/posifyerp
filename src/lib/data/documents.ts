@@ -18,6 +18,8 @@ export const documentSettingsStore = createCollection<DocumentSettings>([
     billNext: 246,
     purchaseInvoicePrefix: "PINV",
     purchaseInvoiceNext: 1020,
+    giftCardPrefix: "GC",
+    giftCardNext: 1004,
     useYear: true,
     padding: 4,
     taxLabel: "VAT",
@@ -30,7 +32,7 @@ export const documentSettingsStore = createCollection<DocumentSettings>([
   },
 ]);
 
-export type DocumentKind = "quotation" | "invoice" | "order" | "bill" | "purchaseInvoice";
+export type DocumentKind = "quotation" | "invoice" | "order" | "bill" | "purchaseInvoice" | "giftCard";
 
 const COUNTERS: Record<
   DocumentKind,
@@ -41,6 +43,7 @@ const COUNTERS: Record<
   order: { prefix: "orderPrefix", next: "orderNext", label: "Purchase order" },
   bill: { prefix: "billPrefix", next: "billNext", label: "Supplier bill" },
   purchaseInvoice: { prefix: "purchaseInvoicePrefix", next: "purchaseInvoiceNext", label: "Purchase invoice" },
+  giftCard: { prefix: "giftCardPrefix", next: "giftCardNext", label: "Gift card" },
 };
 
 /** The one settings row. */
