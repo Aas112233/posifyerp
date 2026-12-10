@@ -42,9 +42,15 @@ const APP_URL = process.env.POSIFY_APP_URL
 const ORIGIN = new URL(APP_URL).origin
 const PEPPER = process.env.POSIFY_PASSWORD_PEPPER
 const PASSWORD_PARAMS = { algorithm: 2, version: 1, memoryCost: 19456, timeCost: 2, parallelism: 1, outputLen: 32 }
+// Mirrors PIN_PARAMS in src/lib/server/security/password.ts — deliberately harder than a
+// password, because a 4-digit secret has no entropy of its own to protect.
+const PIN_PARAMS = { algorithm: 2, version: 1, memoryCost: 65_536, timeCost: 3, parallelism: 1, outputLen: 32 }
 
 const hashPassword = (plaintext) =>
   hash(Buffer.from(plaintext, 'utf8'), { ...PASSWORD_PARAMS, secret: Buffer.from(PEPPER, 'utf8') })
+
+const hashPin = (pin) =>
+  hash(Buffer.from(pin, 'utf8'), { ...PIN_PARAMS, secret: Buffer.from(PEPPER, 'utf8') })
 
 // ---------------------------------------------------------------------------
 // assertion bookkeeping
@@ -615,6 +621,99 @@ async function run({ db, accounts, env }) {
   if (lock && lock.response.status !== 429) {
     check('repeated failures engage a lockout', false, `never left ${lock.response.status} in 6 attempts`)
   }
+
+  section('counter sign-in')
+  // Another eleven-ish requests against the same per-address budget, so it waits again for
+  // exactly the reason above: an IP-limiter 429 and a lockout 429 look identical in a
+  // assertion unless the window was quiet first.
+  console.info('    … waiting out the per-IP sign-in window (61 s)')
+  await new Promise((resolve) => setTimeout(resolve, 61_000))
+
+  const ownPin = String(1000 + (randomBytes(2).readUInt16BE(0) % 9000))
+  await db.query('UPDATE staff SET pos_user_id = $2, pos_pin_hash = $3 WHERE id = $1', [
+    accounts.owner.id,
+    'VRF-OWN',
+    await hashPin(ownPin),
+  ])
+  await db.query('UPDATE staff SET pos_user_id = $2, pos_pin_hash = $3 WHERE id = $1', [
+    accounts.nosales.id,
+    'VRF-STK',
+    await hashPin('4321'),
+  ])
+
+  const atCounter = (identifier, pin) =>
+    call('/api/v1/pos/sign-in', { method: 'POST', body: { terminalId: env.terminal, identifier, pin } })
+
+  const counterOk = await atCounter('VRF-OWN', ownPin)
+  expectStatus('a staff code and PIN open the till', counterOk.response, 200, counterOk.body)
+  check(
+    'the answer names the person, the role and the till',
+    counterOk.body?.data?.staff?.roleName === 'Owner' &&
+      Boolean(counterOk.body?.data?.staff?.name) &&
+      counterOk.body?.data?.terminal?.name === 'TILL-01',
+    JSON.stringify(counterOk.body?.data ?? null),
+  )
+  const counterCookie = cookieValue(counterOk.cookie)
+  check('a session cookie is issued at the counter too', Boolean(counterCookie), counterCookie ? counterCookie.slice(0, 26) + '…' : 'none')
+  check('the PIN never appears in the response body', !JSON.stringify(counterOk.body ?? {}).includes(ownPin), 'body scanned')
+
+  const contextAfterPin = await call('/api/v1/pos/context', { cookie: counterCookie })
+  expectStatus('the counter session is a real session, not a stub', contextAfterPin.response, 200, contextAfterPin.body)
+
+  const wrongPin = await atCounter('VRF-OWN', '0000')
+  expectStatus('a wrong PIN is refused', wrongPin.response, 401, wrongPin.body)
+  const unknownCode = await atCounter('VRF-NONE', ownPin)
+  expectStatus('an unknown code is refused', unknownCode.response, 401, unknownCode.body)
+  check(
+    'and both refusals are worded identically (no staff-register oracle)',
+    wrongPin.body?.error?.message === unknownCode.body?.error?.message,
+    `${JSON.stringify(wrongPin.body?.error?.message)} vs ${JSON.stringify(unknownCode.body?.error?.message)}`,
+  )
+
+  const counterRefused = await atCounter('VRF-STK', '4321')
+  expectStatus('a role without till access is refused at the counter', counterRefused.response, 403, counterRefused.body)
+  check(
+    'and the refusal names the permission instead of blaming the PIN',
+    String(counterRefused.body?.error?.message ?? '').includes('pos.access') &&
+      counterRefused.body?.error?.details?.permission === 'pos.access',
+    `${counterRefused.body?.error?.message} / ${JSON.stringify(counterRefused.body?.error?.details ?? null)}`,
+  )
+
+  // A PIN that is not 4–8 digits is refused by the contract before the credential is touched,
+  // so a stub finger on a keypad cannot consume the lockout budget or reach Argon2 at all.
+  // (This check exists because an earlier version of this loop tripped over it by accident:
+  // it generated 3-digit PINs, every attempt 422'd, and the lockout was never reached — the
+  // suite reported "no lockout" while the endpoint had correctly refused malformed input.)
+  const malformed = await atCounter('VRF-OWN', '12')
+  expectStatus('a malformed PIN never reaches the credential check', malformed.response, 422, malformed.body)
+
+  let pinLock = null
+  for (let attempt = 1; attempt <= 6; attempt += 1) {
+    // Four digits, always: the contract is what decides, so the test must satisfy it to be
+    // measuring the lockout rather than the validator.
+    pinLock = await atCounter('VRF-OWN', String(1000 + attempt))
+    if (pinLock.response.status === 429) {
+      check(`the ${attempt}th wrong PIN is met with a wait`, pinLock.body?.error?.code === 'LOCKED_OUT', `${pinLock.body?.error?.code} after ${attempt} attempts`)
+      break
+    }
+  }
+  if (pinLock && pinLock.response.status !== 429) {
+    check('repeated wrong PINs engage a lockout', false, `never left ${pinLock.response.status} in 6 attempts`)
+  }
+
+  // Scope separation, proven from the ledger rather than with another sign-in request: the
+  // per-address budget is nearly spent by this point, and a request that 429s on the IP
+  // limiter would prove nothing about the account. A PIN lockout must not reach the web
+  // password — same person, two credentials, two budgets, by design.
+  const scopes = await db.query(
+    `SELECT scope, count(*)::int AS failures
+       FROM pos_login_attempts
+      WHERE staff_id = $1 AND ok = FALSE
+      GROUP BY scope`,
+    [accounts.owner.id],
+  )
+  const byScope = Object.fromEntries(scopes.rows.map((row) => [row.scope, row.failures]))
+  check('the PIN lockout is scoped to the counter, not the account', (byScope.pos ?? 0) >= 5 && (byScope.web ?? 0) === 0, JSON.stringify(byScope))
 }
 
 // ---------------------------------------------------------------------------
