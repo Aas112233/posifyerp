@@ -11,7 +11,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict o5bfemkDDcSTcI95Jigfmx8LxqKaaQela1vLTSuLZBK9NosJ6l9saiFnqBxB29C
+\restrict 6h1sYzBnm8VIYTCP0CM1cGsNX8kaTBXGXhGSqipu6Cd8gprDCQr1hTUb2rhwyUW
 
 -- Dumped from database version 18.7
 -- Dumped by pg_dump version 18.7
@@ -1107,8 +1107,15 @@ CREATE TABLE public.pos_audit_events (
     reference text,
     detail text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT pos_audit_events_kind_check CHECK ((kind = ANY (ARRAY['shift-open'::text, 'shift-close'::text, 'cash-in'::text, 'cash-out'::text, 'sale'::text, 'void'::text, 'hold'::text, 'resume'::text, 'operator'::text, 'config'::text, 'reprint'::text])))
+    CONSTRAINT pos_audit_events_kind_check CHECK ((kind = ANY (ARRAY['shift-open'::text, 'shift-close'::text, 'cash-in'::text, 'cash-out'::text, 'sale'::text, 'void'::text, 'return'::text, 'hold'::text, 'resume'::text, 'operator'::text, 'config'::text, 'reprint'::text])))
 );
+
+
+--
+-- Name: CONSTRAINT pos_audit_events_kind_check ON pos_audit_events; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON CONSTRAINT pos_audit_events_kind_check ON public.pos_audit_events IS 'The counter event vocabulary. A return is distinct from a void: one restocks lines of a sale that stands, the other reverses the receipt.';
 
 
 --
@@ -5013,5 +5020,5 @@ ALTER TABLE ONLY public.supplier_products
 -- PostgreSQL database dump complete
 --
 
-\unrestrict o5bfemkDDcSTcI95Jigfmx8LxqKaaQela1vLTSuLZBK9NosJ6l9saiFnqBxB29C
+\unrestrict 6h1sYzBnm8VIYTCP0CM1cGsNX8kaTBXGXhGSqipu6Cd8gprDCQr1hTUb2rhwyUW
 

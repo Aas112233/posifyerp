@@ -85,6 +85,24 @@ function SidebarNavItem({ item, depth = 0 }: { item: NavItem; depth?: number }) 
   const hasChildren = !!item.items?.length;
   const childActive = hasChildren && item.items!.some((c) => isActivePath(pathname, c.href));
 
+  // The group's own open state, held here rather than derived on every render. `defaultOpen` is the
+  // initial value of an UNCONTROLLED collapsible: Base UI reads it once and warns when the expression
+  // behind it changes afterwards — which it does on every navigation, because it is derived from the
+  // pathname. Same rule, but now the sidebar knows what it currently shows.
+  //
+  // Declared before the leaf-item return below, not after it: a hook placed in only one branch would
+  // change the hook order between renders of the same item.
+  const containsRoute = active || childActive;
+  const [open, setOpen] = React.useState(containsRoute);
+  const activeOnLastRender = React.useRef(containsRoute);
+  React.useEffect(() => {
+    // Open the group a navigation has just landed in, even if it was collapsed — that is what the
+    // derived default existed to do. Closing is never automatic: a sidebar that folds itself shut
+    // while somebody is working is a worse defect than the warning being fixed here.
+    if (containsRoute && !activeOnLastRender.current) setOpen(true);
+    activeOnLastRender.current = containsRoute;
+  }, [containsRoute]);
+
   if (!hasChildren) {
     return (
       <SidebarMenuItem>
@@ -108,7 +126,7 @@ function SidebarNavItem({ item, depth = 0 }: { item: NavItem; depth?: number }) 
 
   return (
     <SidebarMenuItem>
-      <Collapsible defaultOpen={active || childActive} className="group/collapsible">
+      <Collapsible open={open} onOpenChange={(next) => setOpen(next)} className="group/collapsible">
         <CollapsibleTrigger
           render={
             <SidebarMenuButton tooltip={item.title} className="data-[state=open]:bg-sidebar-accent" />

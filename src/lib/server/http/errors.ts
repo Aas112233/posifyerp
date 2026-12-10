@@ -1,4 +1,5 @@
 import 'server-only'
+import { z } from 'zod'
 
 // The single error taxonomy for every endpoint.
 //
@@ -173,12 +174,34 @@ export function fromDatabaseError(error: unknown): ApiError {
   }
 }
 
+/**
+ * A schema parsed inside a handler — a path parameter, a compound key — throws the same ZodError
+ * `parseBody` avoids by using `safeParse`, and it deserves the same answer. Left to the generic
+ * branch below it becomes a 500 saying "something went wrong on our side", which is untrue (our
+ * side worked perfectly; the caller sent `null` where a uuid belongs) and operationally worse than
+ * the label suggests: `retryable` is derived from the code, so a till would treat an unusable
+ * identifier as a transient fault and retry it until the shift closed.
+ *
+ * The duck-typing is not paranoia. `instanceof` silently misses when a bundler ends up holding two
+ * copies of zod, and the exact failure this exists to prevent is the one a miss reproduces.
+ */
+function isValidationError(error: unknown): error is z.ZodError {
+  if (error instanceof z.ZodError) return true
+  const candidate = error as { name?: string; issues?: unknown } | null
+  return candidate?.name === 'ZodError' && Array.isArray(candidate.issues)
+}
+
 /** Anything can be thrown by anything. This is the only place that decides what a client sees. */
 export function toApiError(error: unknown): ApiError {
   if (error instanceof ApiError) return error
   if (error instanceof SyntaxError) {
     // Thrown by Response.json() on a body that is not JSON.
     return new ApiError('MALFORMED_REQUEST', 'The request body was not valid JSON.')
+  }
+  if (isValidationError(error)) {
+    // A malformed path or query value is the caller's mistake, and it must not borrow the
+    // wording of ours. See `isValidationError` for why a 500 here is worse than cosmetic.
+    return ApiError.validation(z.treeifyError(error), 'That reference is not valid.')
   }
   const name = (error as { name?: string })?.name ?? ''
   if (name === 'DatabaseError' || name === 'PostgresError' || (error as { code?: string })?.code) {

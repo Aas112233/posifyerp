@@ -441,11 +441,20 @@ async function main() {
     // The mirror of that: the sweep stops at the boundary the schema drew. A BEFORE DELETE
     // trigger raises per row, so the probe has to name an id that exists or it would delete
     // nothing and report the control as working.
-    const auditProbe = await db.query('SELECT min(id) AS id, count(*)::int AS n FROM pos_audit_events')
-    const auditId = auditProbe.rows[0].id
+    // It writes its own row rather than borrowing one from history. On a freshly migrated database
+    // the log is legitimately empty, and a control that can only be demonstrated after some other
+    // suite has produced traffic is not verified on the day the schema is built — which is exactly
+    // the day it matters. The insert sits inside the same savepoint, so the probe leaves no trace
+    // either way, and a row the trigger will not let be removed cannot be removed later by hand.
     await db.query('SAVEPOINT audit_probe')
     let auditMessage = null
+    let auditId = null
     try {
+      const written = await db.query(
+        `INSERT INTO pos_audit_events (kind, actor_name, detail)
+         VALUES ('config', 'verification suite', 'append-only probe') RETURNING id`,
+      )
+      auditId = written.rows[0].id
       await db.query('DELETE FROM pos_audit_events WHERE id = $1', [auditId])
     } catch (cause) {
       auditMessage = cause.message ?? String(cause)
@@ -454,7 +463,7 @@ async function main() {
     expect(
       'the audit trail cannot be swept — its trigger still refuses a DELETE',
       auditId !== null && /append-only/.test(auditMessage ?? ''),
-      auditId === null ? 'no audit rows to test against' : (auditMessage ?? 'the DELETE was allowed'),
+      auditId === null ? `the probe could not write its own row: ${auditMessage}` : (auditMessage ?? 'the DELETE was allowed'),
     )
   } finally {
     await db.query('ROLLBACK')

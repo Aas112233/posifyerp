@@ -26,6 +26,28 @@ reader needs to know which sentence to trust today.
   cash) and `GET /api/v1/pos/catalog` (branch-filtered stock and units — it refuses an
   unfiltered catalogue). `/pos` prices, stocks and records its sales through the same money
   path as the API, with no receipt number invented in a browser.
+- The counter's own operations, since the till was wired to them:
+  `POST /api/v1/pos/shift/open|close` (float in, counted figure and variance out; one open register
+  per terminal is enforced by the schema's own unique index, so the race is lost in the database
+  rather than argued in application code), `GET|POST /api/v1/pos/cash-movements` (a payout is
+  refused when it exceeds what the drawer holds — the guard is in the `UPDATE`'s `WHERE`, not in a
+  read-then-write), the parked-cart group over `pos_holds` with per-terminal hold numbers,
+  `GET /api/v1/customers` for the till's customer field, and `POST /api/v1/sales/:id/print`, which
+  reads the totals back off the stored sale rather than recomputing them and records the reprint.
+- Till configuration: `GET|PATCH /api/v1/pos/terminals[/:id]` and
+  `PUT /api/v1/pos/terminals/:id/approval-pin`. The settings list is declared once in
+  `services/terminals.ts` and generates the projection, the PATCH whitelist and the DTO together, so
+  a setting cannot be readable-but-unwritable or — worse — writable-but-invisible. The PIN is hashed
+  and never returned, and the schema's own CHECK refuses an active till that requires approvals
+  without one, so "approvals on" can never mean "approved by nothing".
+- `GET|POST /api/v1/sales/:id/returns`. The refund is priced in SQL from the stored line
+  (`round(line_total * returned / sold, 2)`), allocated across the original tenders in SQL, credited
+  back to the gift card with a ledger row that names the return, and paid out of the register that
+  took the cash. Restock is per product in base units; a product with no `stock_levels` row at this
+  branch stops the transaction rather than refunding into thin air.
+- `GET /api/v1/pos/day` — the trading day: takings by tender, voids and returns kept separate (with
+  the returns that did not restock called out), and each shift's expected, counted and variance. It
+  reports a day; it does not lock one. Locking is a decision with a table of its own, not a flag.
 - Session cookie, CSRF defences, rate limiting, security headers, least-privilege DB role.
 
 **Not real yet**:
@@ -35,9 +57,9 @@ reader needs to know which sentence to trust today.
   `src/lib/data/`. They are not reading the tables this API writes. Moving them is its own
   refactor, one domain per change, gated by `cacheComponents: true` — `cookies()` cannot be read
   in a page outside a `<Suspense>` boundary, and that is a build error, not a warning. The
-  recipe is *Migrating a screen off the demo collections* below, and that section names the
-  till's own leftovers: shift open/close, cash in/out, held orders, receipt printing and
-  customer attach have no endpoint at all, which is why its demo terminals are still loaded.
+  recipe is *Migrating a screen off the demo collections* below. The endpoint gaps that section used
+  to list are closed; what still holds the till's demo rows back is a list of seven client-side
+  readers, which is the last section of this file.
 - Loyalty earning and redemption: `loyalty_entries` exists and nothing writes it. The earn
   rate and gross-versus-net-of-VAT are the shop's decision.
 - Gift-card tenders **work** since `0007`: a tender names its card, the balance moves behind a
@@ -356,27 +378,40 @@ a DTO. That is the real cost of the remaining eighty — the read model, not the
 
 ### Why the till still loads demo terminals
 
-`/pos` prices, stocks and records through the server now, but the domain's demo rows were **not**
-deleted, and deleting them is not a cleanup task — it would break five consumers that have nothing
-else to read. The whole authenticated API surface today is eleven routes
-(`auth`: me, sign-in, sign-out, password-change · `sales`: list/create, void · `pos`: sign-in,
-context, catalog · `reports`: two legacy ones). Still with no endpoint at all:
+`/pos` prices, stocks and records through the server, and every operation the counter needs has an
+endpoint behind it now — twenty-one route modules under `/api/v1`, plus the two legacy reports
+routes. The domain's demo rows were still **not** deleted, and that is deliberate: deleting them is
+not a cleanup task, it is breaking seven modules that have nothing else to read. What is missing here
+is a screen migration, not an API.
 
-| Missing | What it would have to do | Who is stuck on the client-side copy |
-| --- | --- | --- |
-| shift open / close | open a register with a float, close it with a counted figure, and refuse a second open register on the terminal | `lib/data/pos.ts` (`openRegister`), `pos-session.ts` |
-| cash in / out | write the `cash_movements` row the drawer view sums, with a reason and an actor | the till's own cash drawer panel |
-| held orders | park a cart per terminal and bring it back — the schema has no table for it, so this is a migration before it is an endpoint | `lib/data/pos.ts` holds, `pos-session.ts` |
-| receipt printing | a reprint that records the reprint in the audit trail, and the approval-PIN check a manager override needs | `pos-session.ts`, `pos-forms.tsx`, `/pos/setup` |
-| customer attach | resolve a walk-in to a `customers` row at the till, which is also what loyalty and `due` would hang on | the till's customer field |
-| terminal + register CRUD | list/create/rename tills, set the approval PIN | `/pos/setup` page, `pos-forms.tsx`, `relations.ts` |
+| Reader | Size | What it still does in the browser | Endpoint that already exists |
+| --- | --- | --- | --- |
+| `src/app/(app)/pos/setup/page.tsx` | 993 | `useCollection(posTerminalsStore)` renders and edits the tills | `GET`/`PATCH`/`POST /api/v1/pos/terminals` |
+| `src/components/forms/pos-forms.tsx` | 1027 | imports `createTerminal`, `updateTerminal`, `setApprovalPin` from `lib/data/pos` — it writes a hashed-looking PIN into a client collection | `POST`/`PATCH …/terminals/:id`, `PUT …/terminals/:id/approval-pin` |
+| `src/lib/data/pos-session.ts` | 465 | resolves the till, its register and the PIN locally | `pos/sign-in`, `pos/context`, `pos/shift/*` |
+| `src/lib/data/relations.ts` | 319 | draws the "POS tills" section from the store | a DAL read over `pos_terminals`, which exists |
+| `src/lib/data/printing.ts` | — | `terminalById()` for header text and print flags | `POST /api/v1/sales/:id/print` |
+| `src/lib/data/returns.ts` | — | `terminalById()` on a client-side refund path that the server now owns | `GET`/`POST /api/v1/sales/:id/returns` |
+| `src/components/print/printable.tsx` | — | `defaultTerminal()` for the printed header | the print DTO |
 
-`posTerminalsStore` is imported by `src/app/(app)/pos/setup/page.tsx`,
-`src/components/forms/pos-forms.tsx`, `src/lib/data/pos-session.ts` and
-`src/lib/data/relations.ts`, and three of those four are screens outside `/pos` — so a row
-deleted "because the till does not need it any more" would empty the setup screen and the
-POS section of the relations browser. The honest sequence is one endpoint group at a time,
-deleting the rows in the same change that removes their last reader.
+`lib/data/pos.ts` itself is 1171 lines: the store, the demo rows, and the client-side twins of
+endpoints that now exist. It is the last thing standing between this domain and its deletion.
+
+Four of those seven are modules other screens import, not the till itself, so a row deleted "because
+`/pos` does not need it any more" would empty the setup screen and the POS section of the relations
+browser while the till carried on looking correct. The rule this domain is being finished under:
+**delete the rows in the same change that removes their last reader**, one reader group per change.
+
+Genuinely unfinished here, as opposed to merely un-migrated:
+
+- The stored terminal rules `require_approval`, `void_window_minutes`, `cash_out_limit`,
+  `require_customer` and `customer_above` are configured, persisted, validated and returned — and
+  **not enforced** by the sale, void or cash endpoints. A till can currently be set to forbid an
+  unapproved override and then take one. That gap is stated rather than hidden, because the settings
+  screen makes it look finished.
+- A day close that **locks** a date. `/api/v1/pos/day` reports one; nothing marks a day immutable,
+  and that is an owner decision with a table of its own.
+- Loyalty and gift-card issuance, both blocked on decisions the shop has to make — see *Not real yet*.
 
 ## Adding an endpoint
 

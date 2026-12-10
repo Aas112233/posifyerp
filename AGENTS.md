@@ -131,11 +131,16 @@ rule exists, and what the next screen needs first (a DAL read and a DTO, not JSX
 deleted rather than left writing into a collection the screen no longer reads — a button that
 stores a sale nobody can retrieve is worse than no button.
 
-`/pos` is migrated too, and only that far: shift open/close, cash in/out, held orders, receipt
-printing and customer attach have **no endpoints**, so the till's demo terminals are still loaded
-— `posTerminalsStore` is read by `/pos/setup`, `pos-forms.tsx`, `pos-session.ts` and
-`relations.ts`, three of them outside the till. The list of what is missing and who is blocked on
-it is the table at the end of `docs/backend.md`. Nothing was deleted to make the diff look done.
+`/pos` is migrated too, and further than that: shift open/close, cash in/out, held orders, receipt
+printing, customer attach, till settings with the approval PIN, returns and the trading-day report all
+have endpoints and the till uses them. What is still client-side is the **data** the other POS screens
+read — seven modules, including `/pos/setup` (993 lines), `pos-forms.tsx` (1027), `pos-session.ts`,
+`relations.ts`, `printing.ts`, `returns.ts` and `printable.tsx` — so the till's demo terminal rows stay
+until their last reader goes. Two things in the domain are unfinished rather than merely un-migrated:
+the stored terminal rules (`require_approval`, `void_window_minutes`, `cash_out_limit`,
+`require_customer`) are configured, persisted and returned but **not enforced** by the sale, void and
+cash endpoints; and nothing can lock a trading day — `/api/v1/pos/day` only reports one. The table at
+the end of `docs/backend.md` has the detail. Nothing was deleted to make the diff look done.
 
 `src/app/api/reports/**` predates the backend and still answers from the in-memory
 warehouse, but it is no longer open: both routes call `authorizeReports()`
@@ -255,7 +260,7 @@ npx tsc --noEmit --incremental false -p tsconfig.json
 npm run build         # the real gate: compiles, prerenders and type-checks
 npm run db:migrate    # then npm run db:seed, once, on a fresh database
 npm run verify:money  # 51 checks: stock, drawer, ledger figures and the retention sweeps — no server
-npm run verify         # 98 checks over HTTP. Needs `npm run dev` or `npm start` already up
+npm run verify        # 187 checks over HTTP. Needs `npm run dev` or `npm start` already up
 npm run verify:screens # classifies every route under /(app)/: renders, error page, or redirected
 npm run db:maintenance -- --dry-run    # what the retention sweeps would remove today
 ```

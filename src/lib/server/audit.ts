@@ -69,6 +69,10 @@ export type PosAuditInput = {
     | 'cash-out'
     | 'sale'
     | 'void'
+    // A return restocks lines of a sale that still stands; a void reverses the receipt. They are
+    // different events and the counter log has to be able to say which. Mirrors
+    // `pos_audit_events_kind_check` — 0009 added this value there, and the two must stay in step.
+    | 'return'
     | 'hold'
     | 'resume'
     | 'operator'

@@ -92,4 +92,14 @@ export const cashMovementSearchSchema = z.object({
 export type ShiftOpenInput = z.infer<typeof shiftOpenSchema>
 export type ShiftCloseInput = z.infer<typeof shiftCloseSchema>
 export type CashMovementInput = z.infer<typeof cashMovementSchema>
+export const tillDaySchema = z.object({
+  /** Omitted means today, in the database's own date — the till's clock is not the authority. */
+  date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-12-10.')
+    .optional(),
+})
+
+export type TillDayQuery = z.infer<typeof tillDaySchema>
+
 export type CashMovementQuery = z.infer<typeof cashMovementSearchSchema>
