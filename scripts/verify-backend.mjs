@@ -714,6 +714,163 @@ async function run({ db, accounts, env }) {
   )
   const byScope = Object.fromEntries(scopes.rows.map((row) => [row.scope, row.failures]))
   check('the PIN lockout is scoped to the counter, not the account', (byScope.pos ?? 0) >= 5 && (byScope.web ?? 0) === 0, JSON.stringify(byScope))
+
+  section('the counter: shift, drawer, carts and reprints')
+
+  // `env` carries the terminal, product, unit and register the money tests need; the branch is
+  // returned by prepareAccounts alongside it, not inside it. An earlier version of this section
+  // passed `env.branchId`, which was undefined, and the first insert died on the NOT NULL.
+  const counterBranch = (await db.query(`SELECT id FROM branches ORDER BY created_at LIMIT 1`)).rows[0].id
+
+  // Its own till, so opening and closing a shift here cannot collide with the permanent
+  // REG-VERIFY register the money tests run on.
+  await db.query(
+    `INSERT INTO pos_terminals (branch_id, name, receipt_prefix, is_active, hold_expiry_minutes)
+     SELECT $1, 'VERIFY-SHIFT-TILL', 'VS', true, 60
+      WHERE NOT EXISTS (SELECT 1 FROM pos_terminals WHERE receipt_prefix = 'VS')`,
+    [counterBranch],
+  )
+  const shiftTill = (await db.query(`SELECT id FROM pos_terminals WHERE receipt_prefix = 'VS'`)).rows[0].id
+  // A run interrupted mid-shift leaves an open register behind; movements first, then the row.
+  await db.query(`DELETE FROM cash_movements WHERE register_id IN (SELECT id FROM registers WHERE terminal_id = $1)`, [shiftTill])
+  await db.query(`DELETE FROM registers WHERE terminal_id = $1`, [shiftTill])
+
+  const stamp = Date.now()
+  const openBody = { terminalId: shiftTill, floatAmount: '200.00' }
+  const opened = await call('/api/v1/pos/shift/open', { method: 'POST', body: openBody, cookie: counterCookie, requestKey: 'verify-open-' + stamp })
+  expectStatus('a shift opens with its float', opened.response, 201, opened.body)
+  check(
+    'and reports the drawer it starts with',
+    opened.body?.data?.floatAmount === '200.00' && opened.body?.data?.expectedCash === '200.00',
+    JSON.stringify(opened.body?.data ?? null),
+  )
+  const registerId = opened.body?.data?.registerId ?? null
+
+  const openedTwice = await call('/api/v1/pos/shift/open', { method: 'POST', body: openBody, cookie: counterCookie, requestKey: 'verify-open-' + stamp })
+  check(
+    'the same key returns the first shift instead of opening a second',
+    openedTwice.response.status === 200 && openedTwice.body?.meta?.replayed === true,
+    `${openedTwice.response.status} replayed=${openedTwice.body?.meta?.replayed}`,
+  )
+  const openCount = (await db.query(`SELECT count(*)::int AS n FROM registers WHERE terminal_id = $1 AND status = 'open'`, [shiftTill])).rows[0].n
+  check('a replayed open made exactly one open register', openCount === 1, `${openCount} open`)
+
+  const doubleOpen = await call('/api/v1/pos/shift/open', { method: 'POST', body: openBody, cookie: counterCookie, requestKey: 'verify-open-b-' + stamp })
+  expectStatus('a second shift on the same till is refused', doubleOpen.response, 409, doubleOpen.body)
+  check('naming the state rather than the constraint', doubleOpen.body?.error?.code === 'SHIFT_ALREADY_OPEN', String(doubleOpen.body?.error?.code))
+
+  const keylessOpen = await call('/api/v1/pos/shift/open', { method: 'POST', body: openBody, cookie: counterCookie })
+  expectStatus('a shift write with no idempotency key is refused', keylessOpen.response, 422, keylessOpen.body)
+
+  const move = (payload, key) =>
+    call('/api/v1/pos/cash-movements', { method: 'POST', body: payload, cookie: counterCookie, requestKey: key })
+
+  const cashIn = await move({ registerId, direction: 'in', amount: '50.00', reason: 'float top-up' }, 'verify-in-' + stamp)
+  expectStatus('cash can be put into the drawer', cashIn.response, 201, cashIn.body)
+
+  const overDraw = await move({ registerId, direction: 'out', amount: '99999.00', reason: 'more than there is' }, 'verify-over-' + stamp)
+  expectStatus('a payout the drawer cannot cover is refused', overDraw.response, 409, overDraw.body)
+
+  const reasonless = await move({ registerId, direction: 'out', amount: '10.00' }, 'verify-noreason-' + stamp)
+  expectStatus('a move with no reason is refused', reasonless.response, 422, reasonless.body)
+
+  const cashOut = await move({ registerId, direction: 'out', amount: '100.00', reason: 'petty cash out' }, 'verify-out-' + stamp)
+  expectStatus('a payout within the drawer is accepted', cashOut.response, 201, cashOut.body)
+
+  const drawerNow = await call('/api/v1/pos/context?terminalId=' + shiftTill, { cookie: counterCookie })
+  const expectedCash = drawerNow.body?.data?.openRegisters?.[shiftTill]?.expectedCash
+  check('the drawer reads float + in − out', expectedCash === '150.00', String(expectedCash))
+
+  const movements = await call('/api/v1/pos/cash-movements?registerId=' + registerId, { cookie: counterCookie })
+  expectStatus('the drawer keeps its paper trail', movements.response, 200, movements.body)
+  check(
+    'newest first, and the refused payout is not in it',
+    (movements.body?.data ?? []).length === 2 && movements.body?.data?.[0]?.direction === 'out',
+    JSON.stringify((movements.body?.data ?? []).map((row) => row.direction)),
+  )
+
+  const closed = await call('/api/v1/pos/shift/close', { method: 'POST', body: { registerId, countedCash: '150.00' }, cookie: counterCookie, requestKey: 'verify-close-' + stamp })
+  expectStatus('the shift closes against the counted figure', closed.response, 200, closed.body)
+  check('counted equals expected, so the variance is zero', closed.body?.data?.difference === '0.00', JSON.stringify(closed.body?.data ?? null))
+
+  const reclose = await call('/api/v1/pos/shift/close', { method: 'POST', body: { registerId, countedCash: '140.00' }, cookie: counterCookie, requestKey: 'verify-close-again-' + stamp })
+  expectStatus('a closed shift cannot be re-counted', reclose.response, 409, reclose.body)
+
+  const cart = {
+    terminalId: shiftTill,
+    lines: [{ productId: env.product, name: 'Verification item', quantity: 2, unitPrice: '5.00', discount: 0, lineTotal: '10.00' }],
+  }
+  const held = await call('/api/v1/pos/holds', { method: 'POST', body: cart, cookie: counterCookie, requestKey: 'verify-hold-' + stamp })
+  expectStatus('a cart can be parked on the till', held.response, 201, held.body)
+  const holdId = held.body?.data?.id ?? null
+  check(
+    'labelled from the till settings, not from the request',
+    held.body?.data?.customerName === 'Walk-in Customer' && held.body?.data?.holdNumber >= 1,
+    `${held.body?.data?.customerName} #${held.body?.data?.holdNumber}`,
+  )
+
+  const carts = await call('/api/v1/pos/holds?terminalId=' + shiftTill, { cookie: counterCookie })
+  expectStatus('the till can list what is parked on it', carts.response, 200, carts.body)
+  check('and the parked cart is on that list', (carts.body?.data ?? []).some((row) => row.id === holdId), `${carts.body?.data?.length} cart(s)`)
+
+  const resumed = await call('/api/v1/pos/holds/' + holdId, { cookie: counterCookie })
+  expectStatus('a cart can be resumed', resumed.response, 200, resumed.body)
+  check('coming back with its lines intact', (resumed.body?.data?.lines ?? []).length === 1, JSON.stringify(resumed.body?.data?.lines ?? null))
+
+  const discarded = await call('/api/v1/pos/holds/' + holdId, { method: 'DELETE', cookie: counterCookie })
+  expectStatus('a cart can be thrown away', discarded.response, 200, discarded.body)
+  const goneMissing = await call('/api/v1/pos/holds/' + holdId, { cookie: counterCookie })
+  expectStatus('and it is really gone', goneMissing.response, 404, goneMissing.body)
+
+  const wanted = 'VERIFY-WALKIN Customer'
+  const searched = await call('/api/v1/customers?q=VERIFY-WALKIN', { cookie: counterCookie })
+  expectStatus('the customer register can be searched', searched.response, 200, searched.body)
+  if (!(searched.body?.data ?? []).length) {
+    const made = await call('/api/v1/customers', {
+      method: 'POST',
+      body: { name: wanted, phone: '+966500000001' },
+      cookie: counterCookie,
+      requestKey: 'verify-customer-' + stamp,
+    })
+    expectStatus('a holder of customers.manage can create one', made.response, 201, made.body)
+    const found = await call('/api/v1/customers?q=VERIFY-WALKIN', { cookie: counterCookie })
+    check('and it is found by the name it was given', (found.body?.data ?? []).some((row) => row.name === wanted), `${found.body?.data?.length} hit(s)`)
+  } else {
+    check('the fixture customer is still searchable', true, 'created by an earlier run')
+  }
+
+  const stockKeeperCookie = cookieValue(noSalesSignIn.cookie)
+  const refusedShift = await call('/api/v1/pos/shift/open', { method: 'POST', body: openBody, cookie: stockKeeperCookie, requestKey: 'verify-rbac-' + stamp })
+  expectStatus('a role without pos.access cannot open a shift', refusedShift.response, 403, refusedShift.body)
+  const refusedCarts = await call('/api/v1/pos/holds?terminalId=' + shiftTill, { cookie: stockKeeperCookie })
+  expectStatus('and cannot read the carts parked on a till', refusedCarts.response, 403, refusedCarts.body)
+
+  const printable = await db.query(
+    `SELECT id, receipt_no, total::text AS total FROM sales WHERE branch_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [counterBranch],
+  )
+  const sale = printable.rows[0]
+  if (!sale) {
+    check('a sale exists to reprint', false, 'this run created none, so nothing was measured')
+  } else {
+    const before = (await db.query(`SELECT count(*)::int AS n FROM pos_audit_events WHERE kind = 'reprint' AND reference = $1`, [sale.id])).rows[0].n
+    const printed = await call('/api/v1/sales/' + sale.id + '/print', { method: 'POST', cookie: counterCookie })
+    expectStatus('a receipt prints from the stored sale, not from a recomputation', printed.response, 200, printed.body)
+    check(
+      'carrying the number, the totals and the lines the customer was given',
+      printed.body?.data?.receiptNo === sale.receipt_no &&
+        printed.body?.data?.totals?.total === sale.total &&
+        (printed.body?.data?.lines ?? []).length > 0,
+      `${printed.body?.data?.receiptNo} total ${printed.body?.data?.totals?.total} lines ${(printed.body?.data?.lines ?? []).length}`,
+    )
+    const after = (await db.query(`SELECT count(*)::int AS n FROM pos_audit_events WHERE kind = 'reprint' AND reference = $1`, [sale.id])).rows[0].n
+    check('the reprint itself is written to the counter log', after === before + 1, `${before} to ${after}`)
+    const refusedPrint = await call('/api/v1/sales/' + sale.id + '/print', { method: 'POST', cookie: stockKeeperCookie })
+    expectStatus('and a role with no sales or till grant cannot print it', refusedPrint.response, 403, refusedPrint.body)
+  }
+
+  await db.query(`DELETE FROM cash_movements WHERE register_id IN (SELECT id FROM registers WHERE terminal_id = $1)`, [shiftTill])
+  await db.query(`DELETE FROM registers WHERE terminal_id = $1`, [shiftTill])
 }
 
 // ---------------------------------------------------------------------------

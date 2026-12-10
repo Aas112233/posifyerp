@@ -19,7 +19,9 @@
 //   claims to be a sale.
 //
 // WHAT IS DELIBERATELY NOT HERE
-//   Shift open/close, cash in/out, held sales, voiding and receipt printing have no endpoint yet.
+//   Shift open/close, cash in/out, held carts, the customer and receipt reprinting are all server
+//   calls now (`pos-till-ops.tsx` and `lib/pos/api.ts`). What is still client-side is the cart being
+//   rung up and this browser's PIN session. Voiding a finished sale lives on the receipts screen.
 //   Their buttons are rendered disabled with the reason, because a button that writes into a
 //   client-side collection nothing reads is worse than a button that says "not connected".
 
@@ -65,6 +67,15 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { PosLoginPanel } from "@/components/pos/pos-login-panel";
 import { lockPos, usePosSession } from "@/lib/data/pos-session";
+import { listCashMovements, printReceipt, type CashMovement, type HeldCart } from "@/lib/pos/api";
+import {
+  CashMoveDialog,
+  CustomerDialog,
+  HoldsDialog,
+  ShiftCloseDialog,
+  ShiftOpenDialog,
+  parkCurrentCart,
+} from "@/components/pos/pos-till-ops";
 import { discountCeiling, posTotals, type PosTotals } from "@/lib/data/pos";
 import {
   createSale,
@@ -136,6 +147,55 @@ function toTillError(error: unknown): TillError {
   });
 }
 
+function esc(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/**
+ * The printed page, from the server's receipt payload.
+ *
+ * Markup is escaped line by line: a product called "3m <cable>" is ordinary data here and must not
+ * become a tag inside a document this counter hands to the browser's print path.
+ */
+function receiptHtml(paper: Awaited<ReturnType<typeof printReceipt>>): string {
+  const rows = paper.lines
+    .map(
+      (line) =>
+        `<tr><td>${esc(line.name)}${paper.layout.showItemCode && line.sku ? ` <span class=sku>${esc(line.sku)}</span>` : ""}</td>` +
+        `<td class=r>${esc(line.quantity)} × ${esc(line.unitPrice)}</td><td class=r>${esc(line.lineTotal)}</td></tr>`,
+    )
+    .join("");
+  const paid = paper.payments
+    .map((payment) => `<div class=row><span>${esc(payment.method)}</span><span class=r>${esc(payment.amount)}</span></div>`)
+    .join("");
+  const tax = paper.layout.showTaxLines
+    ? `<div class=row><span>Tax ${esc(paper.totals.taxRate)}%</span><span class=r>${esc(paper.totals.tax)}</span></div>`
+    : "";
+  return (
+    "<!doctype html><html><head><meta charset=utf-8><title>" + esc(paper.receiptNo) + "</title>" +
+    "<style>body{font:12px/1.45 ui-monospace,monospace;width:" +
+    (paper.layout.paperFormat === "receipt_58" ? "58mm" : "80mm") +
+    ";margin:0 auto}h1{font-size:14px;margin:0 0 2px;text-align:center}" +
+    ".row{display:flex;justify-content:space-between}table{width:100%;border-collapse:collapse}" +
+    "td{padding:1px 0;vertical-align:top}.r{text-align:right;white-space:nowrap}" +
+    ".sku{opacity:.6;font-size:10px}hr{border:0;border-top:1px dashed #999;margin:6px 0}" +
+    ".void{font-weight:700;text-align:center;letter-spacing:1px}</style></head><body>" +
+    (paper.layout.headerText ? `<div style="text-align:center">${esc(paper.layout.headerText)}</div>` : "") +
+    `<h1>${esc(paper.branch.name)}</h1>` +
+    (paper.branch.city ? `<div style="text-align:center">${esc(paper.branch.city)}</div>` : "") +
+    `<div class=row><span>${esc(paper.receiptNo)}</span><span>${esc(paper.saleOn)}</span></div>` +
+    (paper.layout.showCashier && paper.cashier ? `<div>By ${esc(paper.cashier)}${paper.terminal ? ` · ${esc(paper.terminal)}` : ""}</div>` : "") +
+    (paper.customer.name ? `<div>${esc(paper.customer.name)}</div>` : "") +
+    "<hr><table>" + rows + "</table><hr>" +
+    `<div class=row><span>Total</span><span class=r><b>${esc(paper.totals.total)}</b></span></div>` +
+    paid + tax +
+    (paper.voided ? "<hr><div class=void>*** VOIDED ***</div>" : "") +
+    (paper.layout.returnPolicy ? `<div style="margin-top:6px">${esc(paper.layout.returnPolicy)}</div>` : "") +
+    (paper.layout.footerText ? `<div style="margin-top:6px;text-align:center">${esc(paper.layout.footerText)}</div>` : "") +
+    "</body></html>"
+  );
+}
+
 /** One key per intended sale. Minted when the cart is started, never per attempt. */
 function newSaleKey(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -173,6 +233,13 @@ export function PosScreen() {
 
   const [lockOpen, setLockOpen] = React.useState(false);
   const [notice, setNotice] = React.useState<string | null>(null);
+
+  // Which counter-operations dialog is up. One piece of state, because two of these open at once
+  // would mean two things asking for the operator's attention at a counter.
+  const [ops, setOps] = React.useState<"none" | "open" | "cash" | "close" | "holds" | "customer">("none");
+  const [printing, setPrinting] = React.useState(false);
+  const [customer, setCustomer] = React.useState<{ id: string; name: string } | null>(null);
+  const [movements, setMovements] = React.useState<CashMovement[]>([]);
 
   const searchRef = React.useRef<HTMLInputElement>(null);
   const fullScreen = useFullScreen();
@@ -282,6 +349,99 @@ export function PosScreen() {
     setCartKey(null);
   }
 
+  /** Park what is on the counter. Prices travel for display only; the sale re-prices itself. */
+  async function holdCart() {
+    if (!till || cart.length === 0) return;
+    try {
+      await parkCurrentCart({
+        till,
+        ...(customer ? { customerId: customer.id } : {}),
+        lines: cart.map((line) => ({
+          productId: line.productId,
+          name: line.name,
+          sku: line.sku,
+          quantity: line.quantity,
+          ...(line.unitId ? { unitId: line.unitId } : {}),
+          unitPrice: line.priceText,
+          discount: line.discount,
+          lineTotal: (line.price * line.quantity - line.discount).toFixed(2),
+        })),
+      });
+      clearCart();
+      setCustomer(null);
+      flash("Cart parked. Resume it from Held on this till.");
+    } catch (error) {
+      flash(toTillError(error).message);
+    }
+  }
+
+  /**
+   * A resumed cart carries the price it was parked with. `onHand` is a live figure the cart no
+   * longer knows until the line is searched again, so it is left blank — display only, because
+   * the server re-checks stock when the sale is created and that is the guard that counts.
+   */
+  function takeCart(held: HeldCart) {
+    setCart(
+      held.lines.map((line) => ({
+        productId: line.productId,
+        name: line.name,
+        sku: line.sku ?? "",
+        quantity: Number(line.quantity),
+        price: Number(line.unitPrice),
+        priceText: line.unitPrice,
+        discount: Number(line.discount) || 0,
+        unitId: line.unitId ?? null,
+        onHand: "",
+      })),
+    );
+    if (held.customerId) setCustomer({ id: held.customerId, name: held.customerName });
+    flash(`Cart #${held.holdNumber} is back on the counter.`);
+  }
+
+  /**
+   * Ask the server for the paper, then hand it to the browser's print path.
+   *
+   * The POST is the point: it writes the `reprint` row, so a receipt that reaches a customer twice
+   * is on the record. The hidden iframe exists so the printer gets the receipt and not the whole
+   * counter screen, and because a popup window is exactly what a kiosk browser blocks.
+   */
+  async function printTheReceipt() {
+    if (!receipt) return;
+    setPrinting(true);
+    try {
+      const paper = await printReceipt(receipt.receipt.id);
+      const frame = document.createElement("iframe");
+      frame.setAttribute("aria-hidden", "true");
+      frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+      document.body.appendChild(frame);
+      const doc = frame.contentDocument;
+      if (doc) {
+        doc.open();
+        doc.write(receiptHtml(paper));
+        doc.close();
+        frame.contentWindow?.focus();
+        frame.contentWindow?.print();
+      }
+      window.setTimeout(() => frame.remove(), 60_000);
+      flash(`${paper.receiptNo} sent to the printer.`);
+    } catch (error) {
+      flash(toTillError(error).message);
+    } finally {
+      setPrinting(false);
+    }
+  }
+
+  async function askToClose() {
+    setOps("close");
+    if (!drawer) return;
+    try {
+      setMovements(await listCashMovements({ registerId: drawer.id }));
+    } catch {
+      // The list is context for the count, not a precondition of it.
+      setMovements([]);
+    }
+  }
+
   function canAddMore(product: TillProduct, goingIn: number): boolean {
     if (!till || till.allowNegativeStock) return true;
     const inCart = cart.find((l) => l.productId === product.id)?.quantity ?? 0;
@@ -387,7 +547,7 @@ export function PosScreen() {
         : till.requireShift && !drawer
           ? {
               label: "No open drawer on this till",
-              hint: "This terminal requires a shift, and opening one is not connected to the server yet.",
+              hint: "Open a shift from the counter menu and take the money in. The float is what the drawer is counted against at close.",
             }
           : null;
 
@@ -425,6 +585,7 @@ export function PosScreen() {
           terminalId: till.id,
           // Cash is the tender that needs a drawer to go into; the server refuses cash without one.
           ...(drawer ? { registerId: drawer.id } : {}),
+          ...(customer ? { customerId: customer.id } : {}),
           lines: cart.map((line) => ({
             productId: line.productId,
             quantity: line.quantity,
@@ -570,9 +731,21 @@ export function PosScreen() {
               <DropdownMenuLabel>
                 {drawer ? `Drawer open · ${moneyText(drawer.expectedCash)} expected` : "No drawer open on this till"}
               </DropdownMenuLabel>
-              <DropdownMenuItem disabled>Cash in / cash out — not connected yet</DropdownMenuItem>
-              <DropdownMenuItem disabled>Close shift — not connected yet</DropdownMenuItem>
-              <DropdownMenuItem disabled>Void a sale — not connected yet</DropdownMenuItem>
+              {drawer ? (
+                <>
+                  <DropdownMenuItem onClick={() => setOps("cash")}>Cash in / cash out</DropdownMenuItem>
+                  <DropdownMenuItem onClick={askToClose}>
+                    <LockKeyholeIcon />
+                    Close shift and count the drawer
+                  </DropdownMenuItem>
+                </>
+              ) : (
+                <DropdownMenuItem onClick={() => setOps("open")}>
+                  <VaultIcon />
+                  Open shift on this till
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onClick={() => setOps("holds")}>Held carts</DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={fullScreen.toggle}>
                 {fullScreen.active ? <MinimizeIcon /> : <MaximizeIcon />}
@@ -648,12 +821,16 @@ export function PosScreen() {
             <span className="truncate">{till.name}</span>
           </CardTitle>
           <div className="flex items-center gap-0.5">
-            {/* Held sales and shift moves have no endpoint yet. The buttons stay visible so the
-                screen does not silently lose a capability, and say why they cannot be used. */}
-            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled title="Held sales are not connected to the server yet">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={cart.length === 0}
+              title="Park this cart on the till and serve someone else"
+              onClick={holdCart}
+            >
               Hold
             </Button>
-            <Button variant="ghost" size="sm" className="text-muted-foreground" disabled title="Held sales are not connected to the server yet">
+            <Button variant="ghost" size="sm" onClick={() => setOps("holds")}>
               Held
             </Button>
           </div>
@@ -676,7 +853,7 @@ export function PosScreen() {
                       <div className="truncate text-sm font-medium">{line.name}</div>
                       <div className="text-[11px] text-muted-foreground">
                         {line.sku}
-                        {!till.allowNegativeStock && ` · ${qtyText(line.onHand)} on hand`}
+                        {!till.allowNegativeStock && line.onHand && ` · ${qtyText(line.onHand)} on hand`}
                       </div>
                     </div>
                     <Button
@@ -721,16 +898,14 @@ export function PosScreen() {
           )}
         </CardContent>
         <CardFooter className="flex-col gap-2 border-t p-4">
-          <Button
-            variant="outline"
-            size="sm"
-            className="w-full justify-start"
-            disabled
-            title="Attaching a customer needs the customer read endpoint; a demo id would be refused by POST /api/v1/sales."
-          >
+          <Button variant="outline" size="sm" className="w-full justify-start" onClick={() => setOps("customer")}>
             <UserRoundIcon />
-            <span className="truncate">Walk-in customer</span>
-            <span className="ml-auto text-[10px] text-muted-foreground">customer attach not connected</span>
+            <span className="truncate">{customer ? customer.name : "Walk-in customer"}</span>
+            {customer ? (
+              <span className="ml-auto text-[10px] text-muted-foreground">change</span>
+            ) : (
+              <span className="ml-auto text-[10px] text-muted-foreground">attach</span>
+            )}
           </Button>
 
           <div className="w-full space-y-1 text-sm">
@@ -958,21 +1133,19 @@ export function PosScreen() {
                   <span className="tabular-nums">{formatCurrency(receipt.change)}</span>
                 </div>
               )}
-              <p className="text-[11px] text-muted-foreground">
-                Printing this receipt is not connected yet — the print surface reads documents issued in the browser,
-                and a receipt is now issued by the server.
-              </p>
             </div>
           )}
-          <DialogFooter>
+          <DialogFooter className="gap-2">
             <Button variant="outline" onClick={() => setReceipt(null)}>
               Close
             </Button>
             <Button
-              disabled
-              title="Printing a server receipt needs a print document from the API; nothing is issued in the browser any more."
+              variant="secondary"
+              disabled={printing}
+              title="Reprints are written to the counter log, so a receipt can be accounted for twice."
+              onClick={printTheReceipt}
             >
-              Print
+              {printing ? "Sending…" : "Print"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -987,8 +1160,9 @@ export function PosScreen() {
               Lock the counter
             </DialogTitle>
             <DialogDescription>
-              The PIN session ends and the gate comes back up with it. The drawer is not touched — closing a shift is
-              not connected to the server yet.
+              The PIN session ends and the gate comes back up with it. The drawer is left open on
+              purpose: a shift is closed by counting it, from the counter menu, not by locking the
+              screen.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1007,6 +1181,52 @@ export function PosScreen() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Counter operations: the drawer, the carts, the customer. */}
+      {till && (
+        <>
+          <ShiftOpenDialog
+            open={ops === "open"}
+            onOpenChange={(next) => setOps(next ? "open" : "none")}
+            till={till}
+            onDone={() => {
+              setContextNonce((n) => n + 1);
+              flash("Shift open. The drawer figure is now counted against it.");
+            }}
+          />
+          <ShiftCloseDialog
+            open={ops === "close"}
+            onOpenChange={(next) => setOps(next ? "close" : "none")}
+            till={till}
+            drawer={drawer}
+            movements={movements}
+            onDone={() => {
+              setMovements([]);
+              setContextNonce((n) => n + 1);
+              flash("Shift closed and counted.");
+            }}
+          />
+          <CashMoveDialog
+            open={ops === "cash"}
+            onOpenChange={(next) => setOps(next ? "cash" : "none")}
+            drawer={drawer}
+            onDone={() => setContextNonce((n) => n + 1)}
+          />
+          <HoldsDialog
+            open={ops === "holds"}
+            onOpenChange={(next) => setOps(next ? "holds" : "none")}
+            till={till}
+            onResume={takeCart}
+            onDone={() => flash("Cart discarded.")}
+          />
+          <CustomerDialog
+            open={ops === "customer"}
+            onOpenChange={(next) => setOps(next ? "customer" : "none")}
+            onPick={setCustomer}
+            onClear={() => setCustomer(null)}
+          />
+        </>
+      )}
 
       {notice && (
         <div className="fixed bottom-6 left-1/2 z-50 max-w-[92vw] -translate-x-1/2 rounded-full bg-primary px-4 py-2 text-center text-sm font-medium text-white shadow-lg">

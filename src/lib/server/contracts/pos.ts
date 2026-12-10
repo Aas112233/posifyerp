@@ -51,3 +51,45 @@ export const posSignInSchema = z.object({
 })
 
 export type PosSignInInput = z.infer<typeof posSignInSchema>
+
+// ---------------------------------------------------------------------------
+// Shift and drawer writes
+// ---------------------------------------------------------------------------
+
+/** Money is a decimal string on both sides of the wire: a JS number is how a drawer gains a cent. */
+const money = z
+  .string()
+  .trim()
+  .regex(/^\d{1,12}(\.\d{1,2})?$/, 'Send the amount as a decimal string, for example "250.00".')
+
+export const shiftOpenSchema = z.object({
+  terminalId: uuid,
+  floatAmount: money,
+  /** Optional drawer label. Falls back to the terminal's own name. */
+  name: z.string().trim().min(1).max(60).optional(),
+})
+
+export const shiftCloseSchema = z.object({
+  registerId: uuid,
+  countedCash: money,
+  note: z.string().trim().max(500).optional(),
+})
+
+export const cashMovementSchema = z.object({
+  registerId: uuid,
+  direction: z.enum(['in', 'out']),
+  amount: money.refine((value) => /[1-9]/.test(value), 'The amount must be more than zero.'),
+  /** Required and not defaulted: a move with no reason is the entry an auditor asks about. */
+  reason: z.string().trim().min(3).max(200),
+})
+
+export const cashMovementSearchSchema = z.object({
+  registerId: uuid,
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().max(2048).optional(),
+})
+
+export type ShiftOpenInput = z.infer<typeof shiftOpenSchema>
+export type ShiftCloseInput = z.infer<typeof shiftCloseSchema>
+export type CashMovementInput = z.infer<typeof cashMovementSchema>
+export type CashMovementQuery = z.infer<typeof cashMovementSearchSchema>

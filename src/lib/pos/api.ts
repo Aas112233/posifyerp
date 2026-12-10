@@ -201,7 +201,7 @@ type ErrorEnvelope = {
 type SuccessEnvelope<T> = { data: T; meta?: Record<string, unknown> }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST'
+  method?: 'GET' | 'POST' | 'DELETE'
   body?: unknown
   /** Extra headers, e.g. the idempotency key. */
   headers?: Record<string, string>
@@ -337,6 +337,233 @@ export async function searchTillCatalog(params: {
  * the `x-idempotency-original-status` header, and both are checked because the header survives a
  * body a future proxy might rewrite.
  */
+/** A fresh key for a new intent. Retries of the SAME intent must reuse the one already minted. */
+export function newIntentKey(prefix: string): string {
+  const uuid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  return `${prefix}-${uuid}`
+}
+
+// ---------------------------------------------------------------------------
+// Shift, drawer, held carts, customers, receipts
+// ---------------------------------------------------------------------------
+
+export type ShiftSummary = {
+  registerId: string
+  terminalId: string
+  terminalName: string
+  name: string
+  floatAmount: string
+  expectedCash: string
+  countedCash: string | null
+  openedAt: string
+}
+
+export type ShiftClosing = ShiftSummary & {
+  status: string
+  closedAt: string
+  /** The drawer's truth: counted minus expected. Negative is short. */
+  difference: string
+}
+
+export type CashMovement = {
+  id: string
+  direction: 'in' | 'out'
+  amount: string
+  reason: string
+  staffName: string | null
+  at: string
+}
+
+export async function openShift(input: {
+  terminalId: string
+  floatAmount: string
+  name?: string
+  idempotencyKey: string
+}): Promise<ShiftSummary> {
+  // A replay of the same key returns the shift that was already opened, which is the answer the
+  // cashier wanted the first time, so the response needs no special handling here.
+  const { data } = await request<ShiftSummary>('/api/v1/pos/shift/open', {
+    method: 'POST',
+    body: { terminalId: input.terminalId, floatAmount: input.floatAmount, name: input.name },
+    headers: { 'idempotency-key': input.idempotencyKey },
+  })
+  return data
+}
+
+export async function closeShift(input: {
+  registerId: string
+  countedCash: string
+  note?: string
+  idempotencyKey: string
+}): Promise<ShiftClosing> {
+  const { data } = await request<ShiftClosing>('/api/v1/pos/shift/close', {
+    method: 'POST',
+    body: { registerId: input.registerId, countedCash: input.countedCash, note: input.note },
+    headers: { 'idempotency-key': input.idempotencyKey },
+  })
+  return data
+}
+
+export async function moveCash(input: {
+  registerId: string
+  direction: 'in' | 'out'
+  amount: string
+  reason: string
+  idempotencyKey: string
+}): Promise<CashMovement> {
+  const { data } = await request<CashMovement>('/api/v1/pos/cash-movements', {
+    method: 'POST',
+    body: {
+      registerId: input.registerId,
+      direction: input.direction,
+      amount: input.amount,
+      reason: input.reason,
+    },
+    headers: { 'idempotency-key': input.idempotencyKey },
+  })
+  return data
+}
+
+export async function listCashMovements(params: {
+  registerId: string
+  limit?: number
+  signal?: AbortSignal
+}): Promise<CashMovement[]> {
+  const search = new URLSearchParams()
+  search.set('registerId', params.registerId)
+  search.set('limit', String(params.limit ?? 50))
+  const { data } = await request<CashMovement[]>(`/api/v1/pos/cash-movements?${search.toString()}`, {
+    signal: params.signal,
+  })
+  return data
+}
+
+export type HeldCartLine = {
+  productId: string
+  name: string
+  sku?: string
+  quantity: number
+  unitId?: string
+  unitName?: string
+  unitPrice: string
+  discount: number
+  lineTotal: string
+}
+
+export type HeldCart = {
+  id: string
+  terminalId: string
+  holdNumber: number
+  staffId: string | null
+  staffName: string | null
+  customerId: string | null
+  customerName: string
+  lines: HeldCartLine[]
+  createdAt: string
+  expiresAt: string | null
+}
+
+export async function parkCart(input: {
+  terminalId: string
+  customerId?: string
+  lines: HeldCartLine[]
+  idempotencyKey: string
+}): Promise<HeldCart> {
+  const { data } = await request<HeldCart>('/api/v1/pos/holds', {
+    method: 'POST',
+    body: { terminalId: input.terminalId, customerId: input.customerId, lines: input.lines },
+    headers: { 'idempotency-key': input.idempotencyKey },
+  })
+  return data
+}
+
+export async function listCarts(params: {
+  terminalId: string
+  limit?: number
+  signal?: AbortSignal
+}): Promise<HeldCart[]> {
+  const search = new URLSearchParams()
+  search.set('terminalId', params.terminalId)
+  search.set('limit', String(params.limit ?? 50))
+  const { data } = await request<HeldCart[]>(`/api/v1/pos/holds?${search.toString()}`, { signal: params.signal })
+  return data
+}
+
+/** Resuming writes a `resume` row to the counter log, which is why this is a read that is logged. */
+export async function resumeCart(holdId: string, options: { signal?: AbortSignal } = {}): Promise<HeldCart> {
+  const { data } = await request<HeldCart>(`/api/v1/pos/holds/${holdId}`, { signal: options.signal })
+  return data
+}
+
+export async function discardCart(holdId: string): Promise<{ id: string; holdNumber: number }> {
+  const { data } = await request<{ id: string; holdNumber: number }>(`/api/v1/pos/holds/${holdId}`, { method: 'DELETE' })
+  return data
+}
+
+export type CustomerSummary = {
+  id: string
+  name: string
+  phone: string | null
+  loyaltyPoints: number
+  due: string
+  creditLimit: string
+}
+
+export async function searchCustomers(params: {
+  q: string
+  limit?: number
+  signal?: AbortSignal
+}): Promise<CustomerSummary[]> {
+  const search = new URLSearchParams()
+  search.set('q', params.q)
+  search.set('limit', String(params.limit ?? 10))
+  const { data } = await request<CustomerSummary[]>(`/api/v1/customers?${search.toString()}`, {
+    signal: params.signal,
+  })
+  return data
+}
+
+export type PrintedReceipt = {
+  id: string
+  receiptNo: string
+  status: string
+  voided: boolean
+  saleOn: string
+  branch: { name: string; city: string | null }
+  terminal: string | null
+  cashier: string | null
+  customer: { name: string | null; phone: string | null }
+  layout: {
+    paperFormat: string
+    headerText: string
+    footerText: string
+    returnPolicy: string
+    showCashier: boolean
+    showItemCode: boolean
+    showTaxLines: boolean
+  }
+  totals: {
+    subtotal: string
+    discount: string
+    lineDiscount: string
+    taxRate: string
+    tax: string
+    taxInclusive: boolean
+    rounding: string
+    total: string
+  }
+  lines: { name: string; sku: string | null; quantity: string; unitName: string; unitPrice: string; discount: string; lineTotal: string }[]
+  payments: { method: string; amount: string; reference: string | null }[]
+}
+
+/** The paper, from the stored sale. Writes a `reprint` audit row, so it is a POST. */
+export async function printReceipt(saleId: string): Promise<PrintedReceipt> {
+  const { data } = await request<PrintedReceipt>(`/api/v1/sales/${saleId}/print`, { method: 'POST' })
+  return data
+}
+
 export async function createSale(
   body: CreateSaleBody,
   idempotencyKey: string,
