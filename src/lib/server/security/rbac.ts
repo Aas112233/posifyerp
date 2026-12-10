@@ -36,6 +36,29 @@ export async function assertPermission(principal: Principal, permission: Permiss
   throw ApiError.forbidden(permission, holders)
 }
 
+/**
+ * At least one of these grants, or a wildcard that covers one of them.
+ *
+ * This exists for an endpoint whose subject can be authorised several ways at once — the
+ * reports API spans sales, inventory and financial reporting, and a role entitled to any of
+ * them is entitled to ask what is available. The alternative was inventing a coarser
+ * `reports.view` permission that the catalogue does not contain and the roles screen would
+ * then display beside the three it already has: two names for one decision, and unchecking
+ * one of them would stop meaning anything.
+ *
+ * The refusal still names something a cashier can act on: every role that holds any of the
+ * candidates, unioned, rather than the first one they happen to lack.
+ */
+export async function assertAnyPermission(principal: Principal, permissions: string[]): Promise<void> {
+  if (permissions.some((permission) => principalAllows(principal, permission))) return
+
+  const holders = new Set<string>()
+  for (const permission of permissions) {
+    for (const name of await rolesHolding(permission)) holders.add(name)
+  }
+  throw ApiError.forbidden(permissions.join(' or '), [...holders].sort())
+}
+
 /** True for the owner role, which carries `*`. */
 export function isOwner(principal: Principal): boolean {
   return principal.permissions.includes('*')

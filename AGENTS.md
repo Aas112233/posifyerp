@@ -116,9 +116,15 @@ before adding an endpoint and `db/README.md` before touching the schema.
 are not reading the tables the API writes. That move is gated by `cacheComponents: true` — a
 server component may not read `cookies()` outside a `Suspense` boundary, so wiring a page to
 the session means restructuring the page, which is its own change and not a side effect of a
-feature. `src/app/api/reports/**` predates the backend: it answers from the in-memory
-warehouse and has no authentication. Loyalty earning and gift-card tenders are refused at the
-contract boundary, which is *not* the same as being impossible in the schema.
+feature. `src/app/api/reports/**` predates the backend and still answers from the in-memory
+warehouse, but it is no longer open: both routes call `authorizeReports()`
+(`src/lib/server/security/report-access.ts`), which requires a session plus any one of the three
+`reports.*` grants, and they answer failures in the standard envelope. What remains untrue about
+them is data, not access. Loyalty earning is unimplemented because the earn rate and
+the gross-versus-net-of-VAT choice belong to the shop, not to the code — the ledger, its drift
+view and its reversal exist and wait on those two numbers. Gift-card tenders **do** work since
+0007 (spend behind a balance guard, reversed as its own ledger row); store credit is still
+refused because there is no store-credit balance anywhere in the schema to spend.
 
 So every new client-side list must still be written so it survives the move:
 

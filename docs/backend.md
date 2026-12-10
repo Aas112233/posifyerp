@@ -28,11 +28,20 @@ reader needs to know which sentence to trust today.
   boundary, and that is a build error, not a warning. See *Why an API boundary* below.
 - Loyalty earning and redemption: `loyalty_entries` exists and nothing writes it. The earn
   rate and gross-versus-net-of-VAT are the shop's decision.
-- Gift-card and store-credit tenders: refused by name at the contract boundary, **not** by
-  the schema. `sale_payments` has no column naming which card was spent; see
-  `db/README.md` → *Known gaps*.
-- `GET /api/reports` and `/api/reports/[report]` predate this backend and read the in-memory
-  warehouse. They do not use the harness in this file and have no authentication.
+- Gift-card tenders **work** since `0007`: a tender names its card, the balance moves behind a
+  `balance >= amount` guard in the same statement, a `redemption` entry is written, and a void
+  returns the value as its own `sale_reversal` row. What is *not* implemented is issuing or
+  topping up a card — nothing in `products` says "this line creates a card of face value X", and
+  inventing that with a note would put stored value into the world with no record of what paid
+  for it. `store_credit` stays refused because there is no store-credit balance in the schema.
+- `GET /api/reports` and `/api/reports/[report]` predate this backend and still read the
+  in-memory warehouse — that part is unchanged. Access is no longer open: both call
+  `authorizeReports()` in `src/lib/server/security/report-access.ts`, which demands a session
+  plus any one of `reports.sales · reports.inventory · reports.finance` and refuses in the
+  standard envelope. They are outside `apiRoute` because the CSV branch returns a file rather
+  than a `data` document, so the guard is a call, not the pipeline — which also means a new
+  reports route has to remember to make that call. It does not yet map an individual report to
+  the specific grant its data needs; that belongs with the day the engine reads the database.
 - No scheduler: session and idempotency purges exist as functions and are never called.
 
 ## Shape of the code
@@ -191,6 +200,13 @@ finer than one flag, the service enforces it and refuses with the right wording.
 No price, no total, no tax, no receipt number, no branch, no staff id: all derived by the
 server from its own tables and from the session. A client that could send `unitPrice: 0.01`
 would not have a bug, it would have a till that sells everything for a cent.
+
+`payments[]` entries are `{ method, amount, reference?, giftCardId? }` with method in
+`cash · card · mobile_money · bank_transfer · gift_card`. `giftCardId` is required for a gift
+card and forbidden for anything else — the boundary says so in words, and
+`sale_payments_gift_card_matches_tender` says so in the database, so neither can be forgotten by
+a future caller. The tenders must sum to the server's total exactly; a mismatch is a 422 and
+nothing is written, including the stock that already left the shelf inside the statement.
 
 Inside one transaction, in this order: the trading day must sit in an **open** accounting
 period; a backdated day needs `sales.backdate`; the terminal must belong to the caller's

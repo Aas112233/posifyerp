@@ -2,6 +2,8 @@ import { runReport } from "@/lib/reports/engine";
 import { csvFilename, reportToCsv } from "@/lib/reports/csv";
 import { findReport } from "@/lib/reports/catalog";
 import { parseReportRequest } from "@/lib/reports/query";
+import { errorResponse } from "@/lib/server/http/envelope";
+import { authorizeReports } from "@/lib/server/security/report-access";
 
 // GET /api/reports/[report]?preset=30d|from=&to=&group=&branch=&staff=…
 //   &register=&category=&method=&status=&format=json|csv
@@ -16,6 +18,15 @@ function badRequest(message: string) {
 }
 
 export async function GET(request: Request, context: { params: Promise<{ report: string }> }) {
+  // Identity first, before the report id is even looked at. Answering 404 for an unknown id
+  // and 401 for a known one would make this endpoint a way to enumerate which reports exist
+  // without being able to read any of them.
+  try {
+    await authorizeReports(request);
+  } catch (error) {
+    return errorResponse(error);
+  }
+
   const { report: reportId } = await context.params;
   const report = findReport(reportId);
 

@@ -166,6 +166,43 @@ async function prepareAccounts(db) {
      LIMIT 1`)
   if (!parts.rows[0]) throw new Error('no T1 terminal / SEED-0001 product / Carton unit — run `npm run db:seed`')
 
+  // Two permanent gift-card fixtures, permanent for the same reason the staff accounts are:
+  // the entries they generate live in an append-only ledger, so a card whose whole purpose was
+  // to be deleted cannot be. Its balance is therefore brought back with an ADJUSTMENT entry
+  // rather than by assigning `balance = 100` — the stored figure and the ledger are one fact
+  // seen two ways, and v_gift_card_balance_drift reports any run that fudges either side.
+  const cards = {}
+  for (const fixture of [
+    { key: 'giftCardId', code: 'VERIFY-GIFT-1', want: 100, active: true },
+    { key: 'giftCardOffId', code: 'VERIFY-GIFT-OFF', want: 50, active: false },
+    // Funded on purpose with LESS than one carton: the underfunded test needs a tender whose
+    // amount still equals the sale total, otherwise the total mismatch is refused first and the
+    // balance guard is never reached. That is exactly what an earlier version of this suite
+    // measured by accident — it proved the arithmetic check and reported it as a balance check.
+    { key: 'giftCardShortId', code: 'VERIFY-GIFT-SHORT', want: 5, active: true },
+  ]) {
+    const card = await db.query(
+      `INSERT INTO gift_cards (code, balance, active)
+       VALUES ($1, 0, $2)
+       ON CONFLICT (code) DO UPDATE SET active = EXCLUDED.active
+       RETURNING id`,
+      [fixture.code, fixture.active],
+    )
+    const cardId = card.rows[0].id
+    const ledger = Number(
+      (await db.query('SELECT COALESCE(sum(amount), 0) AS have FROM gift_card_entries WHERE card_id = $1', [cardId])).rows[0].have,
+    )
+    if (ledger !== fixture.want) {
+      await db.query(
+        `INSERT INTO gift_card_entries (card_id, kind, amount, balance_after, actor_id, actor_name, reason)
+         VALUES ($1, 'adjustment', $2, $3, $4, $5, 'verification fixture top-up')`,
+        [cardId, String(fixture.want - ledger), String(fixture.want), accounts.owner.id, 'verification suite'],
+      )
+      await db.query('UPDATE gift_cards SET balance = $2 WHERE id = $1', [cardId, String(fixture.want)])
+    }
+    cards[fixture.key] = cardId
+  }
+
   // The fixture register is REUSED when one is already open. `registers_one_open_per_terminal`
   // refuses a second open register on a terminal, so a run interrupted before its teardown —
   // Ctrl-C, a crash, a killed process — used to make every later run die on the first line of
@@ -187,7 +224,17 @@ async function prepareAccounts(db) {
         [branchId, accounts.owner.id, parts.rows[0].terminal],
       )
 
-  return { branchId, accounts, env: { ...parts.rows[0], registerId: register.rows[0].id } }
+  return {
+    branchId,
+    accounts,
+    env: {
+      ...parts.rows[0],
+      registerId: register.rows[0].id,
+      giftCardId: cards.giftCardId,
+      giftCardOffId: cards.giftCardOffId,
+      giftCardShortId: cards.giftCardShortId,
+    },
+  }
 }
 
 
@@ -377,15 +424,17 @@ async function run({ db, accounts, env }) {
   expectStatus('tender that does not match the total is refused', short.response, 422, short.body)
   check('a refused sale leaves stock exactly where it was', Number(await readStock()) === stockStart - 24, String(await readStock()))
 
-  // Documents where the gift-card refusal actually lives: the zod boundary, not the
-  // database. `sale_payments` still has no gift_card_id, which is why this cannot pass.
+  // A gift card is accepted now that 0007 gave the payment row somewhere to point, but a
+  // tender that says "gift card" without saying WHICH card is still refused — at the
+  // boundary, with a field-level message, before anything is written.
   const gift = await call('/api/v1/sales', {
     method: 'POST',
     body: { ...saleBody, payments: [{ method: 'gift_card', amount: '36' }] },
     cookie: cashierCookie,
     requestKey: newKey(),
   })
-  expectStatus('a gift-card tender is refused at the boundary', gift.response, 422, gift.body)
+  expectStatus('a gift-card tender that names no card is refused', gift.response, 422, gift.body)
+  check('and the refusal points at the field that is missing', JSON.stringify(gift.body ?? {}).includes('giftCardId'), JSON.stringify(gift.body?.error ?? null))
 
   // A void is a write, so it carries a key like the sale does: the same double-press
   // that could ring a sale twice could reverse a sale's stock and drawer twice.
@@ -421,6 +470,121 @@ async function run({ db, accounts, env }) {
   })
   expectStatus('voiding the same sale twice is refused', twice.response, 409, twice.body)
   check('and it says already-voided rather than failing vaguely', twice.body?.error?.code === 'ALREADY_VOIDED', String(twice.body?.error?.code))
+
+  section('gift cards over HTTP')
+  // What `verify:money` proves in SQL, proven through the harness instead: that a card
+  // tender survives validation, the permission gate and the idempotency claim, and that a
+  // retry of the same claim cannot spend the same stored value twice.
+  const readCard = async (cardId) =>
+    (await db.query('SELECT balance FROM gift_cards WHERE id = $1', [cardId])).rows[0]?.balance
+  const cardStart = Number(await readCard(env.giftCardId))
+  const stockBeforeGift = Number(await readStock())
+  const giftBody = {
+    terminalId: env.terminal,
+    registerId: env.registerId,
+    lines: cartonLine,
+    payments: [
+      { method: 'gift_card', amount: '16', giftCardId: env.giftCardId },
+      { method: 'cash', amount: '20' },
+    ],
+  }
+  const giftKey = newKey()
+
+  const giftSale = await call('/api/v1/sales', { method: 'POST', body: giftBody, cookie: cashierCookie, requestKey: giftKey })
+  expectStatus('a gift-card tender naming its card is accepted', giftSale.response, 201, giftSale.body)
+  const giftReceipt = giftSale.body?.data?.id
+  check('the receipt keeps which card was spent', JSON.stringify(giftSale.body?.data?.payments ?? []).includes(String(env.giftCardId)), JSON.stringify(giftSale.body?.data?.payments ?? null))
+  check('the card holds exactly what is left of it', Number(await readCard(env.giftCardId)) === cardStart - 16, `${cardStart} → ${await readCard(env.giftCardId)}`)
+  check('the gift sale took stock like any other sale', Number(await readStock()) === stockBeforeGift - 24, String(await readStock()))
+  const redemption = (await db.query(
+    `SELECT kind, amount, balance_after FROM gift_card_entries WHERE sale_id = $1 AND kind = 'redemption'`,
+    [giftReceipt],
+  )).rows
+  check(
+    'the ledger holds one signed redemption naming the balance it left',
+    redemption.length === 1 && Number(redemption[0].amount) === -16 && Number(redemption[0].balance_after) === cardStart - 16,
+    JSON.stringify(redemption),
+  )
+  const driftAfterGift = (await db.query('SELECT card_id, stored_balance, ledger_balance FROM v_gift_card_balance_drift')).rows
+  check('no card disagrees with its own ledger', driftAfterGift.length === 0, JSON.stringify(driftAfterGift))
+  check('the drawer counted only the cash part of the tender', Number(await readDrawer()) === 520, String(await readDrawer()))
+
+  const giftReplay = await call('/api/v1/sales', { method: 'POST', body: giftBody, cookie: cashierCookie, requestKey: giftKey })
+  expectStatus('the replayed card sale answers 200', giftReplay.response, 200, giftReplay.body)
+  check('a replayed key cannot spend the card twice', Number(await readCard(env.giftCardId)) === cardStart - 16, String(await readCard(env.giftCardId)))
+  check('nor take the stock twice', Number(await readStock()) === stockBeforeGift - 24, String(await readStock()))
+
+  const broke = await call('/api/v1/sales', {
+    method: 'POST',
+    body: { ...giftBody, payments: [{ method: 'gift_card', amount: '36', giftCardId: env.giftCardShortId }] },
+    cookie: cashierCookie,
+    requestKey: newKey(),
+  })
+  expectStatus('a card with too little on it is refused', broke.response, 409, broke.body)
+  check('and it names the balance as the reason', broke.body?.error?.code === 'INSUFFICIENT_BALANCE', String(broke.body?.error?.code))
+  check('the short card was not drawn down by the attempt', Number(await readCard(env.giftCardShortId)) === 5, String(await readCard(env.giftCardShortId)))
+  check('the refused sale left the card exactly where it was', Number(await readCard(env.giftCardId)) === cardStart - 16, String(await readCard(env.giftCardId)))
+  check('and left the shelf exactly where it was', Number(await readStock()) === stockBeforeGift - 24, String(await readStock()))
+
+  const retired = await call('/api/v1/sales', {
+    method: 'POST',
+    body: { ...giftBody, payments: [{ method: 'gift_card', amount: '10', giftCardId: env.giftCardOffId }] },
+    cookie: cashierCookie,
+    requestKey: newKey(),
+  })
+  expectStatus('a retired card is refused before any money moves', retired.response, 422, retired.body)
+  check('and the refusal says the card is the problem', String(retired.body?.error?.message ?? '').toLowerCase().includes('card'), String(retired.body?.error?.message))
+  check('the retired card still holds its money', Number(await readCard(env.giftCardOffId)) === 50, String(await readCard(env.giftCardOffId)))
+
+  const giftVoid = await call(`/api/v1/sales/${giftReceipt}/void`, {
+    method: 'POST',
+    body: { reason: 'customer changed their mind' },
+    cookie: ownerCookie,
+    requestKey: newKey(),
+  })
+  expectStatus('void returns the stored value to the card', giftVoid.response, 200, giftVoid.body)
+  check('void reports the card money going back', String(giftVoid.body?.data?.giftReversed) === '16.00', String(giftVoid.body?.data?.giftReversed))
+  check('the card is whole again', Number(await readCard(env.giftCardId)) === cardStart, `${cardStart} / ${await readCard(env.giftCardId)}`)
+  check('and the shelf and drawer are whole too', Number(await readStock()) === stockBeforeGift && Number(await readDrawer()) === 500, `stock ${await readStock()} drawer ${await readDrawer()}`)
+  const reversal = (await db.query(
+    `SELECT kind, amount FROM gift_card_entries WHERE sale_id = $1 AND kind = 'sale_reversal'`,
+    [giftReceipt],
+  )).rows
+  check('the reversal is its own ledger row, not an erased one', reversal.length === 1 && Number(reversal[0].amount) === 16, JSON.stringify(reversal))
+  const history = (await db.query(
+    `SELECT kind FROM gift_card_entries WHERE card_id = $1 AND sale_id = $2 ORDER BY id`,
+    [env.giftCardId, giftReceipt],
+  )).rows.map((row) => row.kind).join(' then ')
+  check('the card history reads spend then restore', history === 'redemption then sale_reversal', history)
+
+  section('the reports surface')
+  // `/api/reports/**` predates this backend and used to answer anyone who could reach the
+  // port. The data behind it is the demo warehouse, which made it harmless — and a route with
+  // no identity in front of it is a route that will one day hand real figures to a stranger,
+  // with somebody's client already built on the assumption that no login is needed.
+  const asManagerCatalog = await call('/api/reports', { cookie })
+  expectStatus('a role holding a report grant may list the catalogue', asManagerCatalog.response, 200, asManagerCatalog.body)
+  const reportIds = Array.isArray(asManagerCatalog.body?.reports) ? asManagerCatalog.body.reports.map((row) => row.id) : []
+  check('the catalogue arrives as a list of reports', reportIds.length > 0, `${reportIds.length} reports`)
+  const oneReport = reportIds[0]
+
+  const anonCatalog = await call('/api/reports', {})
+  expectStatus('an anonymous caller gets nothing', anonCatalog.response, 401, anonCatalog.body)
+  check('and the refusal is the standard envelope, not an ad-hoc one', anonCatalog.body?.error?.code === 'UNAUTHENTICATED', JSON.stringify(anonCatalog.body ?? null).slice(0, 120))
+
+  const anonKnown = await call(`/api/reports/${oneReport}`, {})
+  const anonUnknown = await call('/api/reports/definitely-not-a-report-id', {})
+  expectStatus('running a report needs a session', anonKnown.response, 401, anonKnown.body)
+  check('a real report id and an invented one answer identically (no enumeration)',
+    anonUnknown.response.status === anonKnown.response.status, `${anonKnown.response.status} vs ${anonUnknown.response.status}`)
+
+  const asCashierCatalog = await call('/api/reports', { cookie: cashierCookie })
+  expectStatus('a role with no report grant at all is refused', asCashierCatalog.response, 403, asCashierCatalog.body)
+  check('and the refusal names roles to ask', Array.isArray(asCashierCatalog.body?.error?.details?.rolesThatCan) && asCashierCatalog.body.error.details.rolesThatCan.length > 0, JSON.stringify(asCashierCatalog.body?.error?.details ?? null))
+
+  const runAsManager = await call(`/api/reports/${oneReport}`, { cookie })
+  expectStatus('and the granted role may run one', runAsManager.response, 200, runAsManager.body)
+  check('the answer is private and never cached', runAsManager.response.headers.get('cache-control')?.includes('no-store') === true, String(runAsManager.response.headers.get('cache-control')))
 
   section('lockout')
   // The suite has already spent part of the per-IP sign-in budget (10/min) on the
@@ -505,7 +669,28 @@ async function main() {
         // controls this suite exists to protect, and a test that drops a control to
         // clean up after itself has tested the wrong thing. The counter log keeps the
         // receipt number as text, which is exactly what an auditor samples.
-        await db.query('DELETE FROM sales WHERE staff_id = ANY($1::uuid[])', [fixtureIds])
+        //
+        // The same rule reaches the sale itself once a gift card has been spent on it.
+        // `gift_card_entries.sale_id` points here and the ledger cannot be edited, so a
+        // sale that discharged a liability is kept — voided, reversed, complete — and the
+        // count is reported. Deleting the evidence to keep the table tidy would be the
+        // database equivalent of the `.catch(() => {})` this file used to lean on.
+        const kept = await db.query(
+          `DELETE FROM sales s
+            WHERE s.staff_id = ANY($1::uuid[])
+              AND NOT EXISTS (SELECT 1 FROM gift_card_entries g WHERE g.sale_id = s.id)
+              AND NOT EXISTS (SELECT 1 FROM loyalty_entries l WHERE l.sale_id = s.id)
+            RETURNING id`,
+          [fixtureIds],
+        )
+        const keptRows = (await db.query(
+          `SELECT count(*)::int AS n FROM sales WHERE staff_id = ANY($1::uuid[])`,
+          [fixtureIds],
+        )).rows[0].n
+        if (keptRows > 0) {
+          console.info(`  note  ${keptRows} fixture sale(s) stay on record: a gift-card ledger entry references them and that ledger is append-only`)
+        }
+        void kept
       } catch (error) {
         console.info(`  WARNING  money fixtures not removed: ${error.message}`)
       }
@@ -515,10 +700,19 @@ async function main() {
       // Reported, not swallowed. This line used to end in `.catch(() => {})`, and the
       // refusals it hid are how fixture rows survived between runs for weeks: a teardown
       // that cannot fail converts a visible problem into a database nobody can trust.
-      try {
-        await db.query('DELETE FROM registers WHERE id = $1', [env.registerId])
-      } catch (error) {
-        leftovers.push(`register ${env.registerId}: ${error.message}`)
+      // A sale that stays on record keeps pointing at its register, and the register cannot
+      // be deleted from under it. That is the same consequence as the append-only ledger two
+      // blocks up, so it is met the same way: report it, keep the document, and let the next
+      // run reuse and re-float the register — which is exactly why that reuse exists.
+      const referencing = (await db.query('SELECT count(*)::int AS n FROM sales WHERE register_id = $1', [env.registerId])).rows[0].n
+      if (referencing > 0) {
+        console.info(`  note  fixture register stays open on purpose: ${referencing} sale(s) on record reference it; the next run reuses and re-floats it`)
+      } else {
+        try {
+          await db.query('DELETE FROM registers WHERE id = $1', [env.registerId])
+        } catch (error) {
+          leftovers.push(`register ${env.registerId}: ${error.message}`)
+        }
       }
     }
 
