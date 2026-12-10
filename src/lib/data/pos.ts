@@ -353,29 +353,14 @@ export function createTerminal(row: PosTerminal, actor = "POS setup") {
 }
 
 // ---- Receipt numbering -----------------------------------------------------
-
-/**
- * The next receipt number, moving this till's own counter on. The sequence
- * belongs to a counter — two registers must never share one — so it is stored
- * per row. POS setup refuses a duplicate prefix, which is what keeps two tills
- * from issuing the same number.
- *
- * The read-then-write below is atomic inside one tab (JavaScript is single
- * threaded) but not across two devices. The server owns this counter:
- *
- *     UPDATE receipt_sequences SET next_number = next_number + 1
- *      WHERE terminal_id = $1
- *  RETURNING next_number;
- *
- * which serialises the allocation on the row lock. A gap in the sequence is
- * acceptable — a refused sale, a void, a reprint — a duplicate is not.
- */
-export function nextReceiptNumber(terminalId?: string): string {
-  const terminal = terminalById(terminalId);
-  const number = String(terminal.receiptNext).padStart(5, "0");
-  posTerminalsStore.update(terminal.id, { receiptNext: terminal.receiptNext + 1 });
-  return `${terminal.receiptPrefix}-${number}`;
-}
+//
+// REMOVED, AND WHY IT CANNOT COME BACK
+//   This file used to hand out receipt numbers from a counter stored in the browser. The
+//   read-then-write was atomic within one tab and nowhere across two, so two tills could
+//   issue the same number — the one defect a tax authority treats as fabricated books. The
+//   allocation is `next_receipt_number()` in the database, an UPDATE … RETURNING that
+//   serialises on the sequence row, and `POST /api/v1/sales` returns the number it issued.
+//   A client-side re-implementation is deliberately absent rather than merely unused.
 
 // ---- Who may run a till ----------------------------------------------------
 
@@ -403,8 +388,8 @@ export const needsCustomer = (terminal: PosTerminal, total: number) =>
   (terminal.customerRequiredAbove > 0 && total > terminal.customerRequiredAbove);
 
 /** Most that may come off one line, in money, given the till's percentage ceiling. */
-export const discountCeiling = (terminal: PosTerminal, lineGross: number) =>
-  round2((lineGross * terminal.maxDiscountPercent) / 100);
+export const discountCeiling = (till: { maxDiscountPercent: number }, lineGross: number) =>
+  round2((lineGross * till.maxDiscountPercent) / 100);
 
 // ---- The maths a sale is priced with ---------------------------------------
 
@@ -429,16 +414,22 @@ export type PosTotals = {
  * last, to the grand total, and the amount it moved is kept so the drawer count
  * can be reconciled against a receipt that does not add up to the penny.
  */
-export function posTotals(terminal: PosTerminal, lines: CartLine[]): PosTotals {
+// The rate, the tax treatment and the rounding now arrive from `GET /api/v1/pos/context` as
+// decimal strings, so this takes the three numbers it needs rather than a whole `PosTerminal`:
+// a display preview must not require an invented terminal row to compute a figure.
+export function posTotals(
+  pricing: { taxRate: number; taxInclusive: boolean; roundingIncrement: number },
+  lines: CartLine[],
+): PosTotals {
   const gross = round2(lines.reduce((sum, l) => sum + l.price * l.quantity, 0));
   const lineDiscount = round2(
     lines.reduce((sum, l) => sum + Math.min(Math.max(l.discount, 0), l.price * l.quantity), 0),
   );
   const net = round2(gross - lineDiscount);
-  const rate = Math.max(0, terminal.taxRate) / 100;
-  const tax = terminal.taxInclusive ? round2(net - net / (1 + rate)) : round2(net * rate);
-  const beforeRounding = terminal.taxInclusive ? net : round2(net + tax);
-  const total = roundToIncrement(beforeRounding, terminal.roundingIncrement);
+  const rate = Math.max(0, pricing.taxRate) / 100;
+  const tax = pricing.taxInclusive ? round2(net - net / (1 + rate)) : round2(net * rate);
+  const beforeRounding = pricing.taxInclusive ? net : round2(net + tax);
+  const total = roundToIncrement(beforeRounding, pricing.roundingIncrement);
   return { gross, lineDiscount, net, tax, rounding: round2(total - beforeRounding), total };
 }
 

@@ -1,0 +1,53 @@
+import { z } from 'zod'
+
+/**
+ * What the counter may ask the server for.
+ *
+ * Both schemas here are READ contracts: they carry search terms and limits, never
+ * identifiers the server could derive itself. A till that could ask for another branch's
+ * stock would not have a bug, it would have a second branch's inventory to sell from, so
+ * the branch comes from the session and is not a parameter at all.
+ */
+
+const uuid = z.string().uuid()
+
+export const tillContextSchema = z.object({
+  /** Ask about one terminal explicitly. Omit it and the caller gets every active terminal
+   *  on their branch plus whichever register is already open — which is what a till does
+   *  when it boots and the cashier has not chosen anything yet. */
+  terminalId: uuid.optional(),
+})
+
+export const tillCatalogSchema = z.object({
+  /** Name, SKU or barcode fragment. Minimum two characters: a one-letter search over a real
+   *  catalogue returns a wall of rows and teaches the cashier to type more anyway. */
+  q: z.string().trim().min(2).max(60).optional(),
+  /** Exact barcode, the scanner path. Checked first, because a scanner firing on a search box
+   *  that still holds yesterday's text must not turn into a fuzzy match. */
+  barcode: z.string().trim().min(3).max(64).optional(),
+  category: uuid.optional(),
+  /** A till usually hides items it cannot sell, but the "sell it anyway, the count is wrong"
+   *  flow needs them visible, so this is the caller's question rather than a server opinion. */
+  includeOutOfStock: z.boolean().default(false),
+  limit: z.coerce.number().int().min(1).max(100).default(30),
+})
+  .refine((query) => query.q !== undefined || query.barcode !== undefined || query.category !== undefined, {
+    // Not laziness: an unfiltered catalogue is a full-table read the counter performs on every
+    // keystroke-clear, and a POS that loads the whole catalogue to draw a keypad is how a
+    // 40 MB laptop freezes at 19:00.
+    message: 'Search the till catalogue with q, barcode or category.',
+  })
+
+export type TillContextQuery = z.infer<typeof tillContextSchema>
+export type TillCatalogQuery = z.infer<typeof tillCatalogSchema>
+
+/** Counter sign-in. Accepted shape only — the credential rules live with the credential. */
+export const posSignInSchema = z.object({
+  terminalId: uuid,
+  /** `pos_user_id`, the code printed on the staff card. Deliberately a string: "0042" is a
+   *  different code from "42" and a numeric coercion would make them the same person. */
+  identifier: z.string().trim().min(2).max(32),
+  pin: z.string().regex(/^\d{4,8}$/, 'The counter PIN is 4 to 8 digits.'),
+})
+
+export type PosSignInInput = z.infer<typeof posSignInSchema>
