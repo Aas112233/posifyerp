@@ -11,7 +11,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict vKpYpHCFmkr2UN2IixRevuzRe152b9CGFO5DYpWhkYzIVZBilOIBKF12IYsjSgs
+\restrict lLq3B3CqbP0HpaoBosv7v9ONjY4mYkGFX83wa0CKVBTUBIPj4CuGmeWLO8HPBFS
 
 -- Dumped from database version 18.7
 -- Dumped by pg_dump version 18.7
@@ -1554,8 +1554,17 @@ CREATE TABLE public.sale_payments (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     paid_on date NOT NULL,
     backdated_by uuid,
-    backdate_reason text
+    backdate_reason text,
+    gift_card_id uuid,
+    CONSTRAINT sale_payments_gift_card_matches_tender CHECK (((method = 'gift_card'::public.payment_method) = (gift_card_id IS NOT NULL)))
 );
+
+
+--
+-- Name: COLUMN sale_payments.gift_card_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sale_payments.gift_card_id IS 'Set exactly when method = gift_card, and never otherwise. It names the liability being discharged; the ledger entry in gift_card_entries is the record that it moved.';
 
 
 --
@@ -3355,6 +3364,13 @@ COMMENT ON INDEX public.sale_items_sale_id_idx IS 'Receipt detail, void reversal
 
 
 --
+-- Name: sale_payments_gift_card_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sale_payments_gift_card_idx ON public.sale_payments USING btree (gift_card_id) WHERE (gift_card_id IS NOT NULL);
+
+
+--
 -- Name: sale_payments_paid_on_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -4503,6 +4519,14 @@ ALTER TABLE ONLY public.sale_payments
 
 
 --
+-- Name: sale_payments sale_payments_gift_card_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.sale_payments
+    ADD CONSTRAINT sale_payments_gift_card_id_fkey FOREIGN KEY (gift_card_id) REFERENCES public.gift_cards(id);
+
+
+--
 -- Name: sale_payments sale_payments_sale_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4874,5 +4898,5 @@ ALTER TABLE ONLY public.supplier_products
 -- PostgreSQL database dump complete
 --
 
-\unrestrict vKpYpHCFmkr2UN2IixRevuzRe152b9CGFO5DYpWhkYzIVZBilOIBKF12IYsjSgs
+\unrestrict lLq3B3CqbP0HpaoBosv7v9ONjY4mYkGFX83wa0CKVBTUBIPj4CuGmeWLO8HPBFS
 

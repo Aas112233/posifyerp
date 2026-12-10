@@ -194,7 +194,7 @@ export type SaleReceipt = {
   discount: string
   tax: string
   total: string
-  payments: { method: string; amount: string }[]
+  payments: { method: string; amount: string; giftCardId: string | null }[]
 }
 
 /** Currency comparisons happen in integer minor units, never with float `===`. */
@@ -252,18 +252,49 @@ const VOID_STATEMENT = `
       FROM restored r
      RETURNING id
   ),
+  -- The status guard is repeated here for a reason, and a regression test depends on it.
+  -- An earlier version of this statement guarded the stock block and the status update but
+  -- NOT the drawer, so a second void of an already-voided sale applied nothing to the
+  -- sale row (correctly reporting already-voided) and still debited the register by the
+  -- cash amount. The count check that catches the first case could not see the second:
+  -- every visible number said "nothing happened" while the till was 36.00 short. A drawer
+  -- that a refused operation can empty is the worst kind of bug in this file.
   cash AS (
     SELECT COALESCE(sum(sp.amount), 0) AS total
       FROM sale_payments sp
      WHERE sp.sale_id = $1
        AND sp.method = 'cash'
+       AND EXISTS (SELECT 1 FROM sales s3 WHERE s3.id = $1 AND s3.status = 'completed')
   ),
   drawer AS (
     UPDATE registers r
        SET cash_sales = r.cash_sales - c.total
       FROM cash c
      WHERE r.id = $6::uuid
+       AND c.total <> 0
      RETURNING r.id
+  ),
+  -- The card gets its value back as a positive entry of its own, which is what
+  -- "void is not delete" means for a liability: the redemption stays in the history and
+  -- the reversal stands beside it. The status guard is repeated here rather than shared,
+  -- for the reason stated at the top of this statement.
+  gift_back AS (
+    UPDATE gift_cards gc
+       SET balance = gc.balance + sp.amount
+      FROM sale_payments sp
+      JOIN sales s2 ON s2.id = sp.sale_id
+     WHERE sp.sale_id = $1
+       AND sp.method = 'gift_card'
+       AND sp.gift_card_id = gc.id
+       AND s2.status = 'completed'
+     RETURNING gc.id AS card_id, sp.amount, gc.balance AS balance_after
+  ),
+  gift_ledger AS (
+    INSERT INTO gift_card_entries (card_id, kind, amount, balance_after, sale_id, actor_id, actor_name, reason)
+    SELECT g.card_id, 'sale_reversal', g.amount, g.balance_after, $1, $2, $7::text,
+           'void of ' || $5 || ' reversed: ' || $3::text
+      FROM gift_back g
+     RETURNING id
   ),
   voided AS (
     UPDATE sales
@@ -277,6 +308,9 @@ const VOID_STATEMENT = `
          (SELECT count(*) FROM movements)                        AS movement_count,
          COALESCE((SELECT total FROM cash), 0)                   AS cash_reversed,
          (SELECT count(*) FROM drawer)                           AS drawer_touched,
+         COALESCE((SELECT sum(amount) FROM gift_back), 0)        AS gift_reversed,
+         (SELECT count(*) FROM gift_back)                        AS gift_cards_touched,
+         (SELECT count(*) FROM gift_ledger)                      AS gift_entries,
          (SELECT count(*) FROM voided)                           AS applied
     FROM voided v`
 
@@ -286,6 +320,8 @@ export type VoidOutcome = {
   total: string
   unitsRestored: string
   cashReversed: string
+  /** Money returned to gift cards. Separate from cash on purpose: the drawer never saw it. */
+  giftReversed: string
   voidedAt: string
 }
 
@@ -368,8 +404,21 @@ export async function voidSale(
       movement_count: number
       cash_reversed: string
       drawer_touched: number
+      gift_reversed: string
+      gift_cards_touched: number
+      gift_entries: number
       applied: number
-    }>(VOID_STATEMENT, [saleId, principal.staffId, reason, sale.branch_id, sale.receipt_no, sale.register_id])
+    }>(VOID_STATEMENT, [
+      saleId,
+      principal.staffId,
+      reason,
+      sale.branch_id,
+      sale.receipt_no,
+      sale.register_id,
+      // The ledger names a person, because a liability that moved with nobody
+      // attached is indistinguishable from one that was taken.
+      principal.name,
+    ])
 
     const result = written.rows[0]
     // The guard lives in the UPDATE, so the honest signal is "nothing was applied",
@@ -388,6 +437,8 @@ export async function voidSale(
         reason,
         units_restored: result.units_restored,
         cash_reversed: result.cash_reversed,
+        gift_reversed: result.gift_reversed,
+        gift_entries: result.gift_entries,
         original_cashier: sale.staff_name,
       },
     })
@@ -411,6 +462,7 @@ export async function voidSale(
       total: result.total,
       unitsRestored: result.units_restored,
       cashReversed: result.cash_reversed,
+      giftReversed: result.gift_reversed,
       voidedAt: new Date().toISOString(),
     }
   })
@@ -525,12 +577,40 @@ const SALE_STATEMENT = `
       FROM deducted d
      RETURNING id
   ),
+  -- A gift card is money the shop was paid for earlier and still owes, so paying with
+  -- one moves a liability rather than the drawer. The reserve IS the guard, exactly as
+  -- with stock: "balance >= amount" is written into the UPDATE, so two tills cannot both spend the
+  -- last of a card. No row back means the card is unknown, switched off or short, and the
+  -- count check after this statement turns that into a refusal that unwinds the sale.
+  spent AS (
+    UPDATE gift_cards gc
+       SET balance = gc.balance - t.amount
+      FROM (
+        SELECT (p ->> 'giftCardId')::uuid AS card_id, (p ->> 'amount')::numeric AS amount
+          FROM jsonb_array_elements($14::jsonb) AS p
+         WHERE p ->> 'method' = 'gift_card'
+      ) t
+     WHERE gc.id = t.card_id
+       AND gc.active
+       AND gc.balance >= t.amount
+     RETURNING gc.id AS card_id, t.amount, gc.balance AS balance_after
+  ),
+  gift_ledger AS (
+    -- The entry and the balance are written by the same statement, so the stored balance
+    -- can never be described by a history that does not add up to it. The view
+    -- v_gift_card_balance_drift is the check that keeps that promise; a row from it is a
+    -- bug report, not a report.
+    INSERT INTO gift_card_entries (card_id, kind, amount, balance_after, sale_id, actor_id, actor_name, reason)
+    SELECT sp.card_id, 'redemption', -sp.amount, sp.balance_after, s.id, $8, $15::text, 'sale ' || $3
+      FROM spent sp, sale s
+     RETURNING id
+  ),
   payments AS (
-    INSERT INTO sale_payments (sale_id, method, amount, reference, paid_on)
+    INSERT INTO sale_payments (sale_id, method, amount, reference, paid_on, gift_card_id)
     SELECT s.id, (p ->> 'method')::payment_method, (p ->> 'amount')::numeric,
-           NULLIF(p ->> 'reference', ''), $11::date
+           NULLIF(p ->> 'reference', ''), $11::date, (p ->> 'giftCardId')::uuid
       FROM sale s, jsonb_array_elements($14::jsonb) AS p
-     RETURNING method, amount
+     RETURNING method, amount, gift_card_id
   ),
   -- The drawer moves in this statement too, rather than in a follow-up write from
   -- JavaScript. It is part of the same business event, so it belongs to the same
@@ -558,7 +638,13 @@ const SALE_STATEMENT = `
          COALESCE((SELECT jsonb_agg(jsonb_build_object('method', p.method::text, 'amount', p.amount::text)) FROM payments p), '[]'::jsonb) AS tenders,
          sh.missing_lines, sh.unpriced_lines, sh.bad_product_lines,
          (SELECT count(*) FROM movements)  AS movement_count,
-         (SELECT count(*) FROM payments)   AS payment_count,
+          (SELECT count(*) FROM payments)   AS payment_count,
+          -- Read back rather than trusted from the request: a gift-card tender that found
+          -- no card to spend produced no row here, and that difference is the refusal.
+          (SELECT count(*) FROM spent)      AS gift_spent,
+          (SELECT count(*) FROM payments WHERE gift_card_id IS NOT NULL) AS gift_payments,
+          (SELECT count(*) FROM gift_ledger) AS gift_entries,
+          (SELECT COALESCE(sum(amount), 0) FROM spent) AS gift_taken,
          (SELECT COALESCE(sum(amount), 0) FROM payments) AS paid,
          (SELECT COALESCE(total, 0) FROM cashed)         AS cash_taken,
          (SELECT count(*) FROM drawer)                   AS drawer_touched
@@ -641,6 +727,30 @@ export async function createSale(
       }
     }
 
+    // --- gift cards must exist and be live -------------------------------
+    // Whether a card has enough on it is deliberately NOT checked here. Only the update
+    // in the statement below can decide that without a race, because two tills reading
+    // "10.00 available" and both spending it is the same bug as overselling a shelf.
+    // What belongs here is the question with no race in it — does this card exist and is
+    // it switched on — because a cashier told "the card is short" when the id was never
+    // issued is a wrong instruction, and they will try again.
+    const cardTenders = input.payments.filter((payment) => payment.method === 'gift_card')
+    if (cardTenders.length) {
+      const cardIds = cardTenders.map((payment) => payment.giftCardId as string)
+      if (new Set(cardIds).size !== cardIds.length) {
+        // Two rows against one card would each be checked against the same starting
+        // balance, and one of them would win arbitrarily.
+        throw new ApiError('VALIDATION_ERROR', 'A gift card can be used once per sale. Combine the amounts into one tender.')
+      }
+      const cards = await client.query<{ id: string }>(
+        `SELECT id FROM gift_cards WHERE id = ANY($1::uuid[]) AND active`,
+        [cardIds],
+      )
+      if (cards.rowCount !== cardIds.length) {
+        throw new ApiError('VALIDATION_ERROR', 'One of the gift cards is not known here, or has been retired.')
+      }
+    }
+
     // --- the receipt number is allocated by the database ------------------
     // `next_receipt_number` is an UPDATE … RETURNING, so concurrent sales on this
     // terminal serialise on that one row and no two documents can share a number.
@@ -664,6 +774,10 @@ export async function createSale(
       paid: string
       cash_taken: string
       drawer_touched: number
+      gift_spent: number
+      gift_payments: number
+      gift_entries: number
+      gift_taken: string
     }>(SALE_STATEMENT, [
       principal.branchId,
       JSON.stringify(input.lines.map((line) => ({
@@ -683,7 +797,15 @@ export async function createSale(
       saleOn,
       idempotencyKey,
       `sale ${receiptNo}`,
-      JSON.stringify(input.payments.map((payment) => ({ method: payment.method, amount: String(payment.amount), reference: payment.reference ?? null }))),
+      // Amounts travel as strings for the same reason they arrive as strings: a JS number
+      // in a money payload is how binary floating point gets into a legal document.
+      JSON.stringify(input.payments.map((payment) => ({
+        method: payment.method,
+        amount: String(payment.amount),
+        reference: payment.reference ?? null,
+        giftCardId: payment.giftCardId ?? null,
+      }))),
+      principal.name,
     ])
 
     const sale = written.rows[0]
@@ -702,6 +824,19 @@ export async function createSale(
     }
     if (toCents(sale.paid) !== toCents(sale.total)) {
       throw new ApiError('VALIDATION_ERROR', 'The tendered amount does not match the total.')
+    }
+    // Every gift-card tender had to find a card to spend. The count is read back from the
+    // update itself rather than trusted from the request, so a card that was short, switched
+    // off between the pre-check and now, or never existed lands here — and here means the
+    // whole sale unwinds, including the stock that already left the shelf in this statement.
+    const giftTenders = input.payments.filter((payment) => payment.method === 'gift_card').length
+    if (Number(sale.gift_spent) !== giftTenders || Number(sale.gift_payments) !== giftTenders) {
+      throw new ApiError('INSUFFICIENT_BALANCE', 'A gift card on this sale is unknown, switched off, or has too little left on it.')
+    }
+    if (Number(sale.gift_entries) !== giftTenders) {
+      // The balance moved and the ledger did not. That is not a customer-facing problem, it
+      // is a broken invariant, and it must not be allowed to persist out of this call.
+      throw new ApiError('INTERNAL', 'A gift card balance moved without its ledger entry. Nothing was saved.')
     }
 
     // The drawer moved INTO the statement above, so there is deliberately no write
@@ -727,6 +862,10 @@ export async function createSale(
         receipt_no: sale.receipt_no,
         total: sale.total,
         cash: cashTaken,
+        // Money that came off a stored-value liability, recorded next to the cash figure
+        // it is not: a shift reconciles on cash alone, and a day's takings are total minus
+        // what the cards already paid for.
+        gift: sale.gift_taken,
         register_id: registerId,
         backdated: saleOn !== today,
       },
@@ -740,7 +879,11 @@ export async function createSale(
       discount: sale.discount,
       tax: sale.tax,
       total: sale.total,
-      payments: input.payments.map((payment) => ({ method: payment.method, amount: String(payment.amount) })),
+      payments: input.payments.map((payment) => ({
+        method: payment.method,
+        amount: String(payment.amount),
+        giftCardId: payment.giftCardId ?? null,
+      })),
     }
   })
 }

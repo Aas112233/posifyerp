@@ -81,7 +81,8 @@ psql "postgresql://posify_app:…@127.0.0.1:5432/posify" -c "create table public
 | `0003_backend_identity.sql` | `app_sessions`, `idempotency_keys`, `pos_login_attempts`, the 35-row `permissions` catalogue; `password_hash` / `pos_pin_hash` become PHC strings | Sessions are stored, not self-contained: only the database can say *this credential is finished*. The cookie's **SHA-256** is stored, never the value. |
 | `0004_spendable_ledgers.sql` | `gift_card_entries`, `loyalty_entries`, `v_gift_card_balance_drift`, `v_loyalty_points_drift`, append-only triggers | A balance a customer can spend is a ledger. Amounts are **signed**, so `SUM()` is the whole reconciliation and a partial reversal is the same kind of row as a partial redemption. `balance_after` is stored so an audit does not replay from the beginning of time. |
 | `0005_owner_wildcard_is_a_grant.sql` | Inserts `('*', …)` into `permissions`; re-documents `roles.is_owner` as a label | `loadPrincipal` builds grants from `role_permissions` rows, so an Owner with no rows would be granted **nothing**. Rescuing that through `is_owner` would give two things a veto over access, and unchecking a permission on the roles screen would silently do nothing. `*` as an ordinary row leaves one place that decides. |
-| `0006_hot_path_indexes.sql` | `sale_items(sale_id)`, `sale_items(product_id, sale_id)`, `sale_payments(sale_id)` | 0001 reached this point with a **primary key and nothing else** on the line tables, so reading one receipt's lines or tenders scanned every line the shop ever wrote — and `sale_items_sale_id_fkey ON DELETE CASCADE` had no index behind it either. Measured, not assumed: one receipt's 400 lines went from a 3,078-buffer sequential scan to 9 buffers (3.57 ms → 0.11 ms); the per-product 30-day report from 3,132 buffers over 100,000 rows to 270 (4.37 ms → 0.83 ms); one receipt's tenders from 5.30 ms to 0.10 ms. Synthetic rows were used for the measurement and deleted afterwards. |
+| `0006_hot_path_indexes.sql` | `sale_items(sale_id)`, `sale_items(product_id, sale_id)`, `sale_payments(sale_id)` — measured, not guessed | 0001 reached this point with a **primary key and nothing else** on the line tables, so reading one receipt's lines or tenders scanned every line the shop ever wrote — and `sale_items_sale_id_fkey ON DELETE CASCADE` had no index behind it either. Measured, not assumed: one receipt's 400 lines went from a 3,078-buffer sequential scan to 9 buffers (3.57 ms → 0.11 ms); the per-product 30-day report from 3,132 buffers over 100,000 rows to 270 (4.37 ms → 0.83 ms); one receipt's tenders from 5.30 ms to 0.10 ms. Synthetic rows were used for the measurement and deleted afterwards. |
+| `0007_gift_card_tenders.sql` | `sale_payments.gift_card_id` + FK + `CHECK ((method = 'gift_card') = (gift_card_id IS NOT NULL))` + a partial index | The API already refused a gift-card tender while the database would have accepted one: a payment row saying "gift card, 20.00" with nowhere to record **which** card. Overloading the free-text `reference` would store a money movement that cannot be joined, audited or reversed. The check is an equality, not an implication, so a card id on a cash row is impossible as well. `store_credit` still has no balance to spend and remains refused. |
 
 ## Money invariants the schema itself enforces
 
@@ -94,7 +95,7 @@ verification suite queries.
 | Stock moves in base units | `quantity_base GENERATED ALWAYS AS (round(quantity * fraction, 3))` on `sale_items`, `purchase_invoice_items`, `purchase_return_items`, and `counted_base` on `stock_counts`. Not insertable — and selling one Carton of 24 must move **24** |
 | A spendable balance is a ledger | `gift_card_entries` / `loyalty_entries`, signed, `balance_after`/`points_after CHECK (>= 0)` |
 | Those ledgers cannot be edited | `reject_mutation()` triggers on `UPDATE` and `DELETE`; no cascade from the parent rows |
-| Stored value is a liability | `gift_cards.balance` is materialised but written in the same transaction as its entry |
+| Stored value is a liability | `gift_cards.balance` is materialised and written in the same statement as its entry. A tender spends it behind a `balance >= amount` guard — the reserve *is* the check, so two tills cannot both spend the last of a card — and records `kind='redemption'`; a void records `kind='sale_reversal'` instead of erasing anything |
 | The drawer reconciles | `v_pos_drawer.expected_cash = float_amount + registers.cash_sales + Σ(cash_in) − Σ(cash_out)` |
 | Derived-vs-stored drift is visible | `v_gift_card_balance_drift`, `v_loyalty_points_drift` return rows only when a materialised column disagrees with its ledger |
 | A receipt number is never reused | `next_receipt_number()` is `UPDATE … RETURNING` on `receipt_sequences`; `sales_receipt_no_key` is globally unique |
@@ -142,9 +143,14 @@ removes the documents, revokes sessions, and deliberately leaves the audit trail
 
 ## Known gaps
 
-- `gift_cards` / store credit have no `sale_payments.gift_card_id`, so a sale cannot record
-  *which* card was spent. The API refuses those tenders by name at its boundary; the schema does
-  not yet refuse them. Fixing it is a migration, not a string in a `reference` column.
+- `store_credit` remains refused and unimplementable: there is no store-credit balance in the
+  schema at all. `customers` holds `due`, `credit_limit` and `loyalty_points`, and none of them
+  is money the shop owes a customer for a return. It needs its own column and its own ledger.
+- Card **issuance and top-up** are not implemented. A sale that sells a gift card is a sale of a
+  product that happens to create a liability, and nothing in `products` says "this line creates
+  a card of face value X"; inventing that with a note or a category name would put stored value
+  into the world with no record of what paid for it. Spending an existing card works and is
+  covered by both suites.
 - `loyalty_entries` exists and nothing writes it: the earn rate and the gross-versus-net
   question are the shop's decision, not the code's.
 - Rollups (`sales_daily`, `stock_daily`, `loyalty_daily`) are declared and nothing writes them,

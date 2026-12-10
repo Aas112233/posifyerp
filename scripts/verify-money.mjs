@@ -75,9 +75,12 @@ async function main() {
     SELECT (SELECT id FROM branches ORDER BY created_at LIMIT 1) AS branch,
            (SELECT id FROM pos_terminals WHERE receipt_prefix = 'T1') AS terminal,
            (SELECT id FROM staff WHERE email = 'owner@example.com') AS staff,
+           (SELECT name FROM staff WHERE email = 'owner@example.com') AS staff_name,
            (SELECT id FROM products WHERE sku = 'SEED-0001') AS product,
            (SELECT id FROM units WHERE name = 'Carton') AS carton`)
-  const { branch, terminal, staff, product, carton } = ids.rows[0]
+  // pg hands back the column alias, and the alias is snake_case: renaming it here rather
+  // than in the SQL keeps the query readable and the variable in the style of the file.
+  const { branch, terminal, staff, staff_name: staffName, product, carton } = ids.rows[0]
   if (!branch || !terminal || !staff || !product || !carton) {
     process.stderr.write('verify:money: seed data missing. Run `npm run db:seed` first.\n')
     await db.end()
@@ -96,12 +99,39 @@ async function main() {
     return { expected: Number(view.expected_cash), cashSales: Number(row.cash_sales) }
   }
 
+  // Counts are compared against themselves, never against zero: this database legitimately
+  // holds permanent fixtures from other suites, and an assertion written as "the table is
+  // empty" turns somebody else's kept row into this run's failure. It did exactly that.
+  const tableCounts = async () => (await db.query(`
+    SELECT (SELECT count(*) FROM sales) AS sales,
+           (SELECT count(*) FROM stock_movements) AS movements,
+           (SELECT count(*) FROM registers) AS registers,
+           (SELECT count(*) FROM sale_items) AS items,
+           (SELECT count(*) FROM gift_cards) AS cards,
+           (SELECT count(*) FROM gift_card_entries) AS gift_entries`)).rows[0]
+
+  const baseline = await tableCounts()
+
   await db.query('BEGIN')
   try {
+    // Its own terminal, created inside the transaction that is rolled back at the end. This
+    // suite used to borrow the seeded T1, which made it collide with the HTTP suite: exactly
+    // one open register per terminal is enforced, and the HTTP fixture register is now a
+    // permanent row because kept sales reference it. Two suites that cannot run in the same
+    // hour is a suite nobody runs twice, so the isolation belongs here rather than in a rule
+    // about ordering.
+    const ownTerminalRow = await db.query(
+      `INSERT INTO pos_terminals (branch_id, name, receipt_prefix, is_active)
+       VALUES ($1, 'MONEY-CHECK-TILL', 'MP', true)
+       RETURNING id`,
+      [branch],
+    )
+    const till = ownTerminalRow.rows[0].id
+
     const register = await db.query(
       `INSERT INTO registers (branch_id, name, status, opened_by, opened_at, float_amount, terminal_id, cash_sales)
        VALUES ($1, 'REG-MONEY-CHECK', 'open', $2, now(), 500, $3, 0) RETURNING id`,
-      [branch, staff, terminal],
+      [branch, staff, till],
     )
     const registerId = register.rows[0].id
     const before = Number(await stockOf('SEED-0001'))
@@ -116,12 +146,16 @@ async function main() {
       true,
       null,
       staff,
-      terminal,
+      till,
       null,
       new Date().toISOString().slice(0, 10),
       'money-check-key',
       'money check',
-      JSON.stringify([{ method: 'cash', amount: '36', reference: null }]),
+      JSON.stringify([{ method: 'cash', amount: '36', reference: null, giftCardId: null }]),
+      // $15: the name written into any ledger entry the sale creates. The statement is
+      // parameterised, so the harness has to send it exactly like the service does — and
+      // if it forgets, Postgres says "there is no parameter $15". That is the point.
+      staffName,
     ])
     const s = sold.rows[0]
 
@@ -134,7 +168,7 @@ async function main() {
     expect('the drawer counts the cash exactly once', after.expected === 536 && after.cashSales === 36, `expected ${after.expected}`)
 
     // --- void it --------------------------------------------------------
-    const voided = await db.query(VOID, [s.id, staff, 'wrong item rung', branch, s.receipt_no, registerId])
+    const voided = await db.query(VOID, [s.id, staff, 'wrong item rung', branch, s.receipt_no, registerId, staffName])
     const v = voided.rows[0]
     expect('void returned the same base units', Number(v.units_restored) === 24, v.units_restored)
     expect('void wrote one return movement', Number(v.movement_count) === 1, v.movement_count)
@@ -144,12 +178,17 @@ async function main() {
     expect('drawer is exactly back to the float', (await drawerOf(registerId)).expected === 500, (await drawerOf(registerId)).expected)
 
     const kinds = await db.query(
-      `SELECT type, quantity FROM stock_movements WHERE reference = 'T1-MONEY-1' ORDER BY id`,
+      `SELECT type, quantity FROM stock_movements WHERE reference = 'T1-MONEY-1'`,
     )
+    // Deliberately not "the first row is the sale": the movement id is a random uuid, so
+    // ordering by it is ordering by luck, and an earlier version of this check passed only
+    // because the generator happened to agree. What has to be true is that both figures
+    // exist — the shelf went out and came back — in any order.
+    const byKind = Object.fromEntries(kinds.rows.map((row) => [row.type, row.quantity]))
     expect(
       'shelf history reads out-then-back rather than nothing',
-      kinds.rowCount === 2 && kinds.rows[0].type === 'sale' && kinds.rows[1].type === 'return',
-      kinds.rows.map((r) => `${r.type}:${r.quantity}`).join(' '),
+      kinds.rowCount === 2 && byKind.sale === '-24.000' && byKind.return === '24.000',
+      `${kinds.rowCount} rows ${JSON.stringify(byKind)}`,
     )
 
     const surviving = await db.query('SELECT status, void_reason FROM sales WHERE id = $1', [s.id])
@@ -159,19 +198,152 @@ async function main() {
       surviving.rows[0].status,
     )
 
-    const again = await db.query(VOID, [s.id, staff, 'trying twice', branch, s.receipt_no, registerId])
+    const again = await db.query(VOID, [s.id, staff, 'trying twice', branch, s.receipt_no, registerId, staffName])
     expect('a second void applies nothing', again.rows.length === 0, `rows ${again.rows.length}`)
+    // The regression this file exists to keep caught here, and it was NOT caught before:
+    // a refused second void applied nothing to the sale row and still debited the register
+    // by the cash amount. Every count said "nothing happened" while the till was 36.00
+    // short. "Nothing happened" has to mean the money too.
+    const afterDoubleVoid = await drawerOf(registerId)
+    expect(
+      'a refused second void does not touch the drawer either',
+      afterDoubleVoid.expected === 500 && afterDoubleVoid.cashSales === 0,
+      `expected ${afterDoubleVoid.expected}, cash_sales ${afterDoubleVoid.cashSales}`,
+    )
     void v
+    void again
+
+    // --- stored value: the drawer is not the only money a till moves -------
+    // Two fixture cards, both invented inside this transaction and therefore erased by the
+    // rollback at the end. One is funded and live, one is funded and switched off, and a
+    // third is live and short — the three ways a card tender can be wrong, because "the
+    // balance moved but the ledger did not" is only visible if each is tried separately.
+    const CARD_OK = '00000000-0000-4000-8000-00000000c0d1'
+    const CARD_OFF = '00000000-0000-4000-8000-00000000c0d2'
+    await db.query(`
+      INSERT INTO gift_cards (id, code, balance, active)
+      VALUES ($1, 'CARD-MONEY-1', 100, true),
+             ($2, 'CARD-MONEY-2', 100, false)
+      ON CONFLICT (id) DO UPDATE SET balance = EXCLUDED.balance, active = EXCLUDED.active`,
+    [CARD_OK, CARD_OFF])
+    // A card cannot simply be *given* a balance: 0004 made the ledger the account, so the
+    // fixture has to open one the way the shop would — an issue entry naming the balance it
+    // created. Skipping that line does not make the test simpler, it makes
+    // v_gift_card_balance_drift report the fixture as a defect.
+    await db.query(`
+      INSERT INTO gift_card_entries (card_id, kind, amount, balance_after, actor_id, actor_name, reason, occurred_at)
+      SELECT id, 'issue', 100, 100, $1, $2, 'money-check fixture', now()
+        FROM unnest($3::uuid[]) AS id
+      ON CONFLICT DO NOTHING`, [staff, staffName, [CARD_OK, CARD_OFF]])
+    const driftAtStart = await db.query('SELECT card_id FROM v_gift_card_balance_drift WHERE card_id = ANY($1::uuid[])', [[CARD_OK, CARD_OFF]])
+    expect('the fixture opens the way the shop would: an issue entry, no drift', driftAtStart.rowCount === 0, `drift rows ${driftAtStart.rowCount}`)
+
+    const sellOn = (payments, key, receipt) => db.query(SELL, [
+      branch,
+      JSON.stringify ? JSON.stringify([{ productId: product, quantity: '1', unitId: carton, discount: '0' }]) : '',
+      receipt,
+      registerId,
+      '15',
+      true,
+      null,
+      staff,
+      till,
+      null,
+      new Date().toISOString().slice(0, 10),
+      key,
+      'gift money check',
+      payments,
+      staffName,
+    ])
+
+    const giftSale = await sellOn(
+      JSON.stringify ? JSON.stringify([
+        { method: 'gift_card', amount: '16', reference: null, giftCardId: CARD_OK },
+        { method: 'cash', amount: '20', reference: null, giftCardId: null },
+      ]) : '',
+      'money-check-gift',
+      'T1-MONEY-2',
+    )
+    const g = giftSale.rows[0]
+    expect('the card spend and the payment row both landed', Number(g.gift_spent) === 1 && Number(g.gift_payments) === 1, `spent ${g.gift_spent}, payments ${g.gift_payments}`)
+    expect('the liability moved once, with an entry attached', Number(g.gift_entries) === 1, `entries ${g.gift_entries}`)
+
+    const cardRow = (await db.query('SELECT balance FROM gift_cards WHERE id = $1', [CARD_OK])).rows[0]
+    expect('the card holds exactly what is left of it', Number(cardRow.balance) === 84, cardRow.balance)
+
+    const entry = (await db.query(
+      `SELECT kind, amount, balance_after FROM gift_card_entries WHERE card_id = $1 AND kind = 'redemption'`,
+      [CARD_OK],
+    )).rows[0]
+    expect(
+      'the redemption is a signed ledger row naming the balance it left',
+      entry.kind === 'redemption' && Number(entry.amount) === -16 && Number(entry.balance_after) === 84,
+      `${entry.kind} ${entry.amount} → ${entry.balance_after}`,
+    )
+    const driftAfterSell = await db.query('SELECT card_id FROM v_gift_card_balance_drift WHERE card_id = ANY($1::uuid[])', [[CARD_OK, CARD_OFF]])
+    expect('stored balance and ledger agree after the spend', driftAfterSell.rowCount === 0, `drift rows ${driftAfterSell.rowCount}`)
+
+    const drawerGift = await drawerOf(registerId)
+    expect('only the cash part of the tender reached the drawer', drawerGift.expected === 520 && drawerGift.cashSales === 20, `expected ${drawerGift.expected}`)
+
+    const giftVoid = await db.query(VOID, [g.id, staff, 'card was charged twice', branch, g.receipt_no, registerId, staffName])
+    const gv = giftVoid.rows[0]
+    expect('void reports the card money going back', Number(gv.gift_reversed) === 16 && Number(gv.gift_cards_touched) === 1, `${gv.gift_reversed}`)
+    expect('void wrote its own reversal entry', Number(gv.gift_entries) === 1, `entries ${gv.gift_entries}`)
+    expect('void did not double-count the card as cash', Number(gv.cash_reversed) === 20, gv.cash_reversed)
+
+    const cardBack = (await db.query('SELECT balance FROM gift_cards WHERE id = $1', [CARD_OK])).rows[0]
+    expect('the card holds exactly what it held before the sale', Number(cardBack.balance) === 100, cardBack.balance)
+    // `id` here is a sequence, so this ordering is insertion order and means something —
+    // unlike the uuid-keyed stock movements above, where it would have been luck.
+    const kinds2 = await db.query('SELECT kind FROM gift_card_entries WHERE card_id = $1 ORDER BY id', [CARD_OK])
+    const history = kinds2.rows.map((row) => row.kind).join(' then ')
+    expect(
+      'the card history reads issued, spent, restored — nothing erased',
+      history === 'issue then redemption then sale_reversal',
+      history,
+    )
+    const driftAfterVoid = await db.query('SELECT card_id FROM v_gift_card_balance_drift WHERE card_id = ANY($1::uuid[])', [[CARD_OK, CARD_OFF]])
+    expect('stored balance and ledger still agree after the void', driftAfterVoid.rowCount === 0, `drift rows ${driftAfterVoid.rowCount}`)
+    expect('the drawer is back to its float after reversing both tenders', (await drawerOf(registerId)).expected === 500, (await drawerOf(registerId)).expected)
+
+    const twiceGift = await db.query(VOID, [g.id, staff, 'trying twice on a card', branch, g.receipt_no, registerId, staffName])
+    expect('a second void returns the card money once only', twiceGift.rows.length === 0, `rows ${twiceGift.rows.length}`)
+
+    // --- the three ways a card tender is wrong -----------------------------
+    const short = await sellOn(
+      JSON.stringify ? JSON.stringify([{ method: 'gift_card', amount: '500', reference: null, giftCardId: CARD_OK }]) : '',
+      'money-check-short',
+      'T1-MONEY-3',
+    )
+    const shortRow = short.rows[0]
+    expect('a card with too little on it spends nothing', Number(shortRow.gift_spent) === 0 && Number(shortRow.gift_entries) === 0, `spent ${shortRow.gift_spent}`)
+    expect('the untouched card still holds its money', Number((await db.query('SELECT balance FROM gift_cards WHERE id = $1', [CARD_OK])).rows[0].balance) === 100)
+
+    const off = await sellOn(
+      JSON.stringify ? JSON.stringify([{ method: 'gift_card', amount: '10', reference: null, giftCardId: CARD_OFF }]) : '',
+      'money-check-off',
+      'T1-MONEY-4',
+    )
+    expect('a retired card spends nothing even when funded', Number(off.rows[0].gift_spent) === 0, `spent ${off.rows[0].gift_spent}`)
+    // The counters are what the service reads to raise INSUFFICIENT_BALANCE; the statement
+    // itself cannot roll back, so what is proven here is that it reports the shortfall
+    // instead of silently writing a payment for a card that was never charged.
+    expect('a short spend is reported, not swallowed', Number(shortRow.gift_payments) === 1 && Number(shortRow.gift_spent) === 0, 'payment row asked, no card charged')
   } finally {
     await db.query('ROLLBACK')
-    const residue = await db.query(
-      `SELECT (SELECT count(*) FROM sales) AS sales,
-              (SELECT count(*) FROM stock_movements) AS movements,
-              (SELECT count(*) FROM registers) AS registers,
-              (SELECT count(*) FROM sale_items) AS items`,
+    // Delta, not zero. The row counts this suite leaves behind must return to whatever they
+    // were when it started — this database legitimately holds permanent fixtures from the HTTP
+    // suite (kept ledger-referenced sales, the open fixture register, the funded cards), and an
+    // assertion written as "the table is empty" reports another run's bookkeeping as this run's
+    // defect, which is precisely what it did once.
+    const after = await tableCounts()
+    const drift = Object.keys(after).filter((key) => String(after[key]) !== String(baseline[key]))
+    expect(
+      'nothing persisted: every table is back to the count it had before BEGIN',
+      drift.length === 0,
+      `${drift.length} drifting ${drift.length ? drift.map((key) => `${key} ${baseline[key]}->${after[key]}`).join(' ') : ''}`,
     )
-    const r = residue.rows[0]
-    expect('nothing persisted', Number(r.sales) + Number(r.movements) + Number(r.registers) + Number(r.items) === 0, JSON.stringify(r))
     await db.end()
   }
 

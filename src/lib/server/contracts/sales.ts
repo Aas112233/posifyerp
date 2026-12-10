@@ -31,22 +31,39 @@ export const saleLineSchema = z.object({
 })
 
 /**
- * The tenders a payment row can express today.
+ * The tenders a payment row can express.
  *
- * `gift_card` and `store_credit` are deliberately absent, and it is not an
- * oversight: `sale_payments` has no column naming WHICH card, or whose credit, is
- * being spent — only a free-text `reference`. Overloading that field as a foreign key
- * would store a money movement whose destination cannot be joined, audited or
- * reversed, and an untraceable gift-card liability is precisely the defect this
- * project refuses to encode. The service refuses both methods by name; the fix is a
- * migration adding `sale_payments.gift_card_id`, not a string in a text column.
+ * `store_credit` is still absent, and it is not an oversight: there is no store-credit
+ * balance in the schema at all. `customers` holds `due`, `credit_limit` and
+ * `loyalty_points`, and none of those is money the shop owes a customer for a return.
+ * Overloading one of them to make the tender work would hide a refund balance from the
+ * receivables report, which is the same class of defect as a card payment that cannot
+ * say which card it spent. It needs its own column and its own ledger.
+ *
+ * `gift_card` arrived with 0007, which gave `sale_payments` a real `gift_card_id`. What
+ * the boundary accepts and what the database can store are the same question, and this
+ * list used to answer it honestly by refusing a tender the row could not record.
  */
-export const TENDERS = ['cash', 'card', 'mobile_money', 'bank_transfer'] as const
-export const salePaymentSchema = z.object({
-  method: z.enum(TENDERS),
-  amount: z.coerce.number().gt(0).lte(99_999_999),
-  reference: z.string().max(120).optional(),
-})
+export const TENDERS = ['cash', 'card', 'mobile_money', 'bank_transfer', 'gift_card'] as const
+
+export const salePaymentSchema = z
+  .object({
+    method: z.enum(TENDERS),
+    amount: z.coerce.number().gt(0).lte(99_999_999),
+    reference: z.string().max(120).optional(),
+    /**
+     * Required for a gift card, forbidden for anything else — the same rule the
+     * database enforces in `sale_payments_gift_card_matches_tender`, stated here too so
+     * the caller gets a field-level 422 rather than a constraint violation. Two
+     * expressions of one rule are acceptable only because they cannot disagree: the
+     * schema's is the earlier, friendlier one and the constraint is the one that holds.
+     */
+    giftCardId: z.string().uuid().optional(),
+  })
+  .refine((payment) => (payment.method === 'gift_card') === (payment.giftCardId !== undefined), {
+    message: 'A gift-card tender has to name the card it is spent from, and no other tender may name one.',
+    path: ['giftCardId'],
+  })
 
 export const createSaleSchema = z.object({
   terminalId: z.string().uuid(),
