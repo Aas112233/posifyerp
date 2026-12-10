@@ -557,6 +557,17 @@ async function run({ db, accounts, env }) {
   )).rows.map((row) => row.kind).join(' then ')
   check('the card history reads spend then restore', history === 'redemption then sale_reversal', history)
 
+  section('the receipts screen reads the database')
+  // The first screen moved off the demo collections, checked the way this project checks
+  // anything: over HTTP, headless, no browser. A screen that compiles and still renders
+  // `src/lib/data/mock.ts` would be the worst possible outcome — green build, pretty table,
+  // and every figure on it invented — so the assertion is about WHICH rows appear.
+  const receipts = await call('/sales', { cookie })
+  expectStatus('a signed-in manager opens the receipts screen', receipts.response, 200, null)
+  check('the table is rendered on the server', receipts.text.includes('All Sales'), `${receipts.text.length} bytes of HTML`)
+  check('the sale rung moments ago is in the markup', Boolean(giftReceipt) && receipts.text.includes(String(giftSale.body?.data?.receiptNo)), `looking for ${String(giftSale.body?.data?.receiptNo)}`)
+  check('and none of the demo receipts are', !receipts.text.includes('SAL-0002'), receipts.text.includes('SAL-0002') ? 'a mock receipt leaked into a real screen' : 'no mock rows')
+
   section('the reports surface')
   // `/api/reports/**` predates this backend and used to answer anyone who could reach the
   // port. The data behind it is the demo warehouse, which made it harmless — and a route with

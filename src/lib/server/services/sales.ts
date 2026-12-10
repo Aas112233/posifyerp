@@ -55,6 +55,19 @@ export type SaleSummary = {
   channel: string
   staffId: string | null
   staffName: string | null
+  /** Whose sale it was, when a customer was attached. Null, not "Walk-in": the
+   *  screen decides what an absent customer is called, because that is a label. */
+  customerName: string | null
+  /** Redundant while every read is branch-scoped from the session, and returned
+   *  anyway because a receipt printed at the counter names its branch. */
+  branchName: string | null
+  itemCount: number
+  /**
+   * Distinct tender methods on this receipt — a split payment arrives as more than one.
+   * Method names, never amounts: the amounts belong on the receipt itself, and a list
+   * endpoint that carried them would be a second, weaker copy of the same money.
+   */
+  tenderMethods: string[]
 }
 
 type SaleRow = {
@@ -68,6 +81,11 @@ type SaleRow = {
   channel: string
   staff_id: string | null
   staff_name: string | null
+  customer_name: string | null
+  branch_name: string | null
+  /** bigint → string from the driver, converted where the DTO is built. */
+  item_count: string
+  tender_methods: string[] | null
 }
 
 /**
@@ -111,11 +129,28 @@ export async function listSales(
             s.total,
             s.status,
             s.channel,
-            s.staff_id,
-            st.name AS staff_name
-       FROM sales s
-       LEFT JOIN staff st ON st.id = s.staff_id
-      WHERE s.branch_id = $1
+             s.staff_id,
+             st.name AS staff_name,
+             -- Added for the receipts screen, which is the first screen to render real
+             -- rows. Every one of these is a read of a fact the database already holds;
+             -- none of them is derived in JavaScript, and the two aggregates ride the
+             -- indexes 0006 added rather than scanning the line tables per row.
+             c.name AS customer_name,
+             b.name AS branch_name,
+             COALESCE(li.item_count, 0) AS item_count,
+             COALESCE(ty.methods, '{}') AS tender_methods
+        FROM sales s
+        LEFT JOIN staff st ON st.id = s.staff_id
+        LEFT JOIN customers c ON c.id = s.customer_id
+        LEFT JOIN branches b ON b.id = s.branch_id
+        LEFT JOIN LATERAL (
+          SELECT count(*) AS item_count FROM sale_items si WHERE si.sale_id = s.id
+        ) li ON true
+        LEFT JOIN LATERAL (
+          SELECT array_agg(DISTINCT sp.method::text) AS methods
+            FROM sale_payments sp WHERE sp.sale_id = s.id
+        ) ty ON true
+       WHERE s.branch_id = $1
         AND ($2::sale_status IS NULL OR s.status = $2::sale_status)
         AND ($3::uuid IS NULL OR s.staff_id = $3::uuid)
         AND ($4::timestamptz IS NULL OR (s.created_at, s.id) < ($4::timestamptz, $5::uuid))
@@ -152,6 +187,15 @@ function toSummary(row: SaleRow): SaleSummary {
     channel: row.channel,
     staffId: row.staff_id,
     staffName: row.staff_name,
+    customerName: row.customer_name,
+    branchName: row.branch_name,
+    // `count()` is a bigint, and the driver hands bigints back as STRINGS so that a row count
+    // above 2^53 cannot silently round. A line count on one receipt will never reach that, and
+    // the screen does arithmetic-free rendering with it — but the conversion is written down
+    // rather than assumed, because "the driver gave me a number" is exactly the sort of
+    // statement this project has had to retract before.
+    itemCount: Number(row.item_count),
+    tenderMethods: row.tender_methods ?? [],
   }
 }
 

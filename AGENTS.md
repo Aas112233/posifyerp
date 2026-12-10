@@ -111,12 +111,20 @@ the money path — `POST /api/v1/sales` and `POST /api/v1/sales/:id/void`, one t
 behind an idempotency key the database claims with a primary key. Read `docs/backend.md`
 before adding an endpoint and `db/README.md` before touching the schema.
 
-**What is not.** Most screens still render from `createCollection()` arrays seeded from
+**What is not.** All but one screen still render from `createCollection()` arrays seeded from
 `src/lib/data/mock.ts`, and `src/lib/data/store.ts` is still their documented swap point. They
 are not reading the tables the API writes. That move is gated by `cacheComponents: true` — a
-server component may not read `cookies()` outside a `Suspense` boundary, so wiring a page to
-the session means restructuring the page, which is its own change and not a side effect of a
-feature. `src/app/api/reports/**` predates the backend and still answers from the in-memory
+page may not resolve dynamic data outside a `Suspense` boundary, so wiring a screen to the
+session means restructuring it, which is its own change and not a side effect of a feature.
+
+`/sales` has made that move and is the reference: a static shell in
+`src/app/(app)/sales/page.tsx`, the dynamic read in
+`src/components/screens/sales-screen.tsx` (session re-checked, `listSales` doing the
+authorising), and the columns in `src/components/screens/sales-table.tsx` — render functions
+cannot cross the server → client boundary, which is why it is three files. The recipe, why each
+rule exists, and what the next screen needs first (a DAL read and a DTO, not JSX) are in
+`docs/backend.md` → *Migrating a screen off the demo collections*. Its create dialog was
+deleted rather than left writing into a collection the screen no longer reads. `src/app/api/reports/**` predates the backend and still answers from the in-memory
 warehouse, but it is no longer open: both routes call `authorizeReports()`
 (`src/lib/server/security/report-access.ts`), which requires a session plus any one of the three
 `reports.*` grants, and they answer failures in the standard envelope. What remains untrue about

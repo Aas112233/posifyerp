@@ -291,6 +291,46 @@ Both suites run headless. `npm run build` and `npx tsc --noEmit --incremental fa
 the compile gates; `tsconfig.tsbuildinfo` can replay stale diagnostics, so a clean answer
 needs the flag.
 
+## Migrating a screen off the demo collections
+
+`/sales` is migrated; the other ~79 screens are not. The pattern is three files, and the split
+is not ceremony — `cacheComponents: true` refuses to build when a page resolves dynamic data
+outside a `<Suspense>` boundary:
+
+| File | Kind | Job |
+| --- | --- | --- |
+| `src/app/(app)/<screen>/page.tsx` | server, static shell | `<Suspense fallback={<Skeleton/>}><XScreen /></Suspense>`. No cookies, no database, no props that need them |
+| `src/components/screens/<x>-screen.tsx` | server, dynamic | `currentPrincipal()` → `redirect('/sign-in')` when absent → call the DAL → map the DTO to the row shape → render the client table |
+| `src/components/screens/<x>-table.tsx` | `"use client"` | the columns, the search string, the formatting. Receives plain serialisable rows |
+
+Why each rule is there:
+
+- **The columns stay in the client file.** `Column<T>` carries render functions and
+  `sortValue`, and functions do not cross the server → client boundary. This is why the screen
+  is two files rather than one big one.
+- **Auth is re-checked in the dynamic component.** `src/proxy.ts` cannot see
+  `app_sessions.revoked_at`, so a session killed since the page was opened must still fail
+  here. The DAL call is the authorisation — `listSales` already separates the branch's rows
+  from the caller's own — so nothing here repeats a permission name; the screen only turns the
+  service's refusal into a panel instead of a stack trace.
+- **Money is formatted from the decimal string.** `formatCurrency(amount: number)` is right for
+  values already held as numbers; a `numeric(14,2)` total is not one. `sales-table.tsx` takes
+  the currency symbol from `Intl` and groups the digits out of the string, so IEEE-754 never
+  stands between the database and a receipt total. Sorting by `Number(row.total)` is fine —
+  ordering is not arithmetic on the amount.
+- **A create action is removed rather than left lying.** The old receipts screen had a dialog
+  that wrote into a client-side collection; on a screen backed by `sales` the row would vanish
+  on the next load. It comes back when `/pos` posts to `POST /api/v1/sales`.
+- **One page, not everything.** 200 newest rows, keyset cursor and `hasMore` already in the
+  DTO, so the "load earlier" affordance is wiring rather than a redesign.
+- **Proof is headless.** `npm run verify` fetches the migrated page over HTTP with a real
+  session and asserts that a sale rung seconds earlier appears in the markup *and* that the
+  demo receipt prefix `SAL-0002…` does not. A green build whose screen still renders mock rows
+  is the failure mode this check exists to catch.
+
+What the next screen needs before it can follow: a DAL read (most resources have none yet) and
+a DTO. That is the real cost of the remaining eighty — the read model, not the JSX.
+
 ## Adding an endpoint
 
 1. Contract first: `contracts/<thing>.ts`. Anything the server can derive must not be a
