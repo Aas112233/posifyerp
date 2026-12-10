@@ -81,6 +81,7 @@ psql "postgresql://posify_app:…@127.0.0.1:5432/posify" -c "create table public
 | `0003_backend_identity.sql` | `app_sessions`, `idempotency_keys`, `pos_login_attempts`, the 35-row `permissions` catalogue; `password_hash` / `pos_pin_hash` become PHC strings | Sessions are stored, not self-contained: only the database can say *this credential is finished*. The cookie's **SHA-256** is stored, never the value. |
 | `0004_spendable_ledgers.sql` | `gift_card_entries`, `loyalty_entries`, `v_gift_card_balance_drift`, `v_loyalty_points_drift`, append-only triggers | A balance a customer can spend is a ledger. Amounts are **signed**, so `SUM()` is the whole reconciliation and a partial reversal is the same kind of row as a partial redemption. `balance_after` is stored so an audit does not replay from the beginning of time. |
 | `0005_owner_wildcard_is_a_grant.sql` | Inserts `('*', …)` into `permissions`; re-documents `roles.is_owner` as a label | `loadPrincipal` builds grants from `role_permissions` rows, so an Owner with no rows would be granted **nothing**. Rescuing that through `is_owner` would give two things a veto over access, and unchecking a permission on the roles screen would silently do nothing. `*` as an ordinary row leaves one place that decides. |
+| `0006_hot_path_indexes.sql` | `sale_items(sale_id)`, `sale_items(product_id, sale_id)`, `sale_payments(sale_id)` | 0001 reached this point with a **primary key and nothing else** on the line tables, so reading one receipt's lines or tenders scanned every line the shop ever wrote — and `sale_items_sale_id_fkey ON DELETE CASCADE` had no index behind it either. Measured, not assumed: one receipt's 400 lines went from a 3,078-buffer sequential scan to 9 buffers (3.57 ms → 0.11 ms); the per-product 30-day report from 3,132 buffers over 100,000 rows to 270 (4.37 ms → 0.83 ms); one receipt's tenders from 5.30 ms to 0.10 ms. Synthetic rows were used for the measurement and deleted afterwards. |
 
 ## Money invariants the schema itself enforces
 
@@ -146,7 +147,12 @@ removes the documents, revokes sessions, and deliberately leaves the audit trail
   not yet refuse them. Fixing it is a migration, not a string in a `reference` column.
 - `loyalty_entries` exists and nothing writes it: the earn rate and the gross-versus-net
   question are the shop's decision, not the code's.
-- Rollups (`sales_daily`, `stock_daily`, `loyalty_daily`) are declared but not populated, and
-  `sale_items` still has no index for a per-product report over millions of lines.
+- Rollups (`sales_daily`, `stock_daily`, `loyalty_daily`) are declared and nothing writes them,
+  so a report that reads history still aggregates rows rather than a daily counter.
+- `goods_receipt_lines`, `journal_lines` and `stock_count_lines` have a primary key and nothing
+  else. That is deliberate — no server path reads them yet, and an index is a permanent write tax
+  on a table that will hold millions of rows. Each gets its index in the change that adds its
+  read. The same reasoning is recorded inside `0006` for `stock_movements.reference`, the one
+  index a receipt-to-shelf trace will need.
 - `purgeExpiredSessions()` and `purgeExpiredClaims()` exist and are correct, and **nothing
   schedules them yet.** A table that only grows is a table that eventually locks the shop out.

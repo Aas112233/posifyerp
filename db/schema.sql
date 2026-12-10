@@ -11,7 +11,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict ZY0zIcunpXUAPXFeZWGkEbJ3faCSy9005xwchJyh9b8dYQbeEQaFNkUzRg2LNMZ
+\restrict vKpYpHCFmkr2UN2IixRevuzRe152b9CGFO5DYpWhkYzIVZBilOIBKF12IYsjSgs
 
 -- Dumped from database version 18.7
 -- Dumped by pg_dump version 18.7
@@ -3327,10 +3327,52 @@ CREATE INDEX registers_terminal_opened_idx ON public.registers USING btree (term
 
 
 --
+-- Name: sale_items_product_sale_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sale_items_product_sale_idx ON public.sale_items USING btree (product_id, sale_id);
+
+
+--
+-- Name: INDEX sale_items_product_sale_idx; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.sale_items_product_sale_idx IS 'Per-product sales reporting over the line table (expected ~2.5M rows). sale_id is included so the join to sales for a date filter needs no heap fetch.';
+
+
+--
+-- Name: sale_items_sale_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sale_items_sale_id_idx ON public.sale_items USING btree (sale_id);
+
+
+--
+-- Name: INDEX sale_items_sale_id_idx; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.sale_items_sale_id_idx IS 'Receipt detail, void reversal and the ON DELETE CASCADE from sales. Without it every line of every sale is read to find one receipt.';
+
+
+--
 -- Name: sale_payments_paid_on_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX sale_payments_paid_on_idx ON public.sale_payments USING btree (paid_on);
+
+
+--
+-- Name: sale_payments_sale_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sale_payments_sale_id_idx ON public.sale_payments USING btree (sale_id);
+
+
+--
+-- Name: INDEX sale_payments_sale_id_idx; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.sale_payments_sale_id_idx IS 'Tenders of one receipt: the drawer reconciliation, the receipt paper, and the void working out what goes back.';
 
 
 --
@@ -4832,5 +4874,5 @@ ALTER TABLE ONLY public.supplier_products
 -- PostgreSQL database dump complete
 --
 
-\unrestrict ZY0zIcunpXUAPXFeZWGkEbJ3faCSy9005xwchJyh9b8dYQbeEQaFNkUzRg2LNMZ
+\unrestrict vKpYpHCFmkr2UN2IixRevuzRe152b9CGFO5DYpWhkYzIVZBilOIBKF12IYsjSgs
 
