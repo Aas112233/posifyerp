@@ -1,0 +1,746 @@
+import 'server-only'
+
+// Reading sales. The write half (create/void) lands here too; this file starts
+// with the read because it is where two rules become visible.
+//
+// SCOPE IS DECIDED HERE, NOT IN THE CLIENT
+//   A cashier may see their own sales; a manager may see the branch's. That is not
+//   a filter someone passes — a `?mine=true` in the query string is a cashier
+//   reading the whole branch by editing a checkbox. The predicate is built from the
+//   principal's own grants and the branch on their session, so a request cannot ask
+//   for a row set its caller is not entitled to.
+//
+// KEYSET, ALWAYS
+//   `WHERE (created_at, id) < (cursor) ORDER BY created_at DESC, id DESC LIMIT n+1`
+//   walks `sales_branch_created_idx`. `OFFSET 50000` is the same query as a full
+//   scan with extra steps: two years of trading is ~650k sales, and the fifth page
+//   of a receipt list must not cost more than the first. The `+1` row is how
+//   `hasMore` is known without a `COUNT(*)` nobody asked for.
+//
+// THE TOTAL IS NEVER SUMMED HERE. A page of receipts answers "what happened", the
+// daily rollups answer "how much", and conflating them is how a report endpoint
+// ends up scanning history on every keypress.
+
+import { z } from 'zod'
+import { listAllows, PERMISSION } from '@/lib/permission-match'
+import { query, withTransaction } from '../db/pool'
+import { ApiError } from '../http/errors'
+import { rolesHolding } from '../security/rbac'
+import { auditIn, posAuditIn } from '../audit'
+import { createSaleSchema } from '../contracts/sales'
+import { decodeCursor, encodeCursor, PAGE_SIZE, toCursorPage, type CursorPage } from '../http/envelope'
+import type { Principal } from '../security/session'
+
+export const listSalesSearchSchema = z.object({
+  limit: z.coerce.number().int().min(1).max(PAGE_SIZE.max).default(PAGE_SIZE.default),
+  cursor: z.string().max(2048).optional(),
+  status: z.enum(['completed', 'voided', 'returned', 'part_returned', 'due']).optional(),
+})
+export type ListSalesQuery = z.infer<typeof listSalesSearchSchema>
+
+/** The cursor is a position in one specific ordering; anything else is a bad link. */
+const salesCursorSchema = z.object({
+  createdAt: z.string().min(10),
+  id: z.string().uuid(),
+})
+
+export type SaleSummary = {
+  id: string
+  receiptNo: string
+  /** `YYYY-MM-DD`. The trading day, not the instant it was keyed. */
+  saleOn: string
+  createdAt: string
+  total: string
+  status: string
+  channel: string
+  staffId: string | null
+  staffName: string | null
+}
+
+type SaleRow = {
+  id: string
+  receipt_no: string
+  /** Already `YYYY-MM-DD`; see the note on `to_char` in the query. */
+  sale_on: string
+  created_at: Date
+  total: string
+  status: string
+  channel: string
+  staff_id: string | null
+  staff_name: string | null
+}
+
+/**
+ * True when the caller may see the whole branch's sales. Without it they see their
+ * own, and without either they get a refusal that names who to ask.
+ */
+export function salesScope(principal: Principal): 'branch' | 'own' | 'none' {
+  if (listAllows(principal.permissions, 'sales.view')) return 'branch'
+  if (listAllows(principal.permissions, 'sales.view_own')) return 'own'
+  return 'none'
+}
+
+export async function listSales(
+  principal: Principal,
+  params: ListSalesQuery,
+): Promise<CursorPage<SaleSummary>> {
+  const scope = salesScope(principal)
+  if (scope === 'none') {
+    throw ApiError.forbidden('sales.view', await rolesHolding('sales.view'))
+  }
+
+  // Branch is taken from the session row, never from the request. A body field
+  // named `branchId` is an invitation to read the next shop's takings.
+  const branchId = principal.branchId
+
+  const cursor = params.cursor
+    ? salesCursorSchema.parse(decodeCursor(params.cursor, salesCursorSchema))
+    : null
+
+  const limit = params.limit
+  const rows = await query<SaleRow>(
+    `SELECT s.id,
+            s.receipt_no,
+            -- Formatted in the database, not in JS. A date column has no zone, but
+            -- the driver hands back a Date built at LOCAL midnight, and
+            -- toISOString() on that in UTC+3 prints the previous day. A sale dated
+            -- 2026-12-10 would read as 2026-12-09 on every screen — the class of
+            -- bug this project treats as a legal defect, not a display bug.
+            to_char(s.sale_on, 'YYYY-MM-DD') AS sale_on,
+            s.created_at,
+            s.total,
+            s.status,
+            s.channel,
+            s.staff_id,
+            st.name AS staff_name
+       FROM sales s
+       LEFT JOIN staff st ON st.id = s.staff_id
+      WHERE s.branch_id = $1
+        AND ($2::sale_status IS NULL OR s.status = $2::sale_status)
+        AND ($3::uuid IS NULL OR s.staff_id = $3::uuid)
+        AND ($4::timestamptz IS NULL OR (s.created_at, s.id) < ($4::timestamptz, $5::uuid))
+      ORDER BY s.created_at DESC, s.id DESC
+      LIMIT $6`,
+    [
+      branchId,
+      params.status ?? null,
+      scope === 'own' ? principal.staffId : null,
+      cursor?.createdAt ?? null,
+      cursor?.id ?? null,
+      limit + 1,
+    ],
+  )
+
+  return toCursorPage(rows.rows.map(toSummary), limit, (row) =>
+    encodeCursor({ createdAt: row.createdAt, id: row.id }),
+  )
+}
+
+/**
+ * Row → DTO, field by field. Money stays a STRING: `numeric(14,2)` arriving as a
+ * JS number is how 0.1 + 0.2 gets into a receipt total, and the client that renders
+ * a till already formats from a string.
+ */
+function toSummary(row: SaleRow): SaleSummary {
+  return {
+    id: row.id,
+    receiptNo: row.receipt_no,
+    saleOn: row.sale_on,
+    createdAt: row.created_at.toISOString(),
+    total: row.total,
+    status: row.status,
+    channel: row.channel,
+    staffId: row.staff_id,
+    staffName: row.staff_name,
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Creating a sale — one business event, one transaction
+// ---------------------------------------------------------------------------
+
+/**
+ * PRICING IS NOT INPUT.
+ * The client sends product ids and quantities. Every price, fraction, line total,
+ * subtotal, tax and order total in this statement is read out of `products`,
+ * `product_units` and the terminal's own VAT configuration. That is why the whole
+ * computation lives in one SQL statement rather than in JavaScript: the alternative
+ * is to pull prices across the wire, multiply them in floating point, and send a
+ * number back to be stored in a `numeric(14,2)` column — which is how a till ends up
+ * two halalas short on a carton of 24 and no one can say why.
+ *
+ * THE STOCK GUARD IS THE UPDATE ITSELF.
+ * `UPDATE stock_levels … WHERE on_hand >= quantity` reserves atomically. A separate
+ * "check there is enough, then deduct" is a race that oversells the moment two
+ * counters scan the last unit, and the receipt number is already allocated by then,
+ * so the damage is permanent. Any line that fails the guard appears in `shortage` and
+ * the transaction is aborted before anything is visible.
+ *
+ * THE DRAWER HAS ONE WRITE PER CASH SALE, AND IT IS NOT `cash_movements`.
+ * `v_pos_drawer` computes expected cash as float + `registers.cash_sales` +
+ * Σ(in) − Σ(out). Recording a sale in BOTH `cash_sales` and `cash_movements` would
+ * count the same note twice and the drawer would appear to be short by its own takings
+ * at close. So a sale touches `cash_sales`, and `cash_movements` stays what it is: the
+ * float, the payout, the bank run.
+ */
+export type CreateSaleInput = z.infer<typeof createSaleSchema>
+
+export type SaleReceipt = {
+  id: string
+  receiptNo: string
+  saleOn: string
+  subtotal: string
+  discount: string
+  tax: string
+  total: string
+  payments: { method: string; amount: string }[]
+}
+
+/** Currency comparisons happen in integer minor units, never with float `===`. */
+function toCents(value: string | number): number {
+  return Math.round(Number(value) * 100)
+}
+
+/**
+ * VOID IS NOT DELETE, AND THIS STATEMENT IS WHY THE DISTINCTION EXISTS.
+ *
+ * Deleting a sale would erase the only record that the money was ever taken, which
+ * leaves the day unexplainable: the drawer counted cash that no document accounts for,
+ * and the stock report shows units that nobody moved. So the sale row stays, keeps its
+ * receipt number, and gains a status plus a name and a reason — and everything the sale
+ * did is put back as its own positive entry.
+ *
+ * Read it as an inverse of the create statement, line for line:
+ *   * stock returns by `quantity_base`, the same generated base-unit figure that was
+ *     taken out — not by the sold quantity, which is the carton-vs-24-pieces trap in
+ *     reverse;
+ *   * a movement of type `return` is written per line, so the shelf history reads
+ *     "out on the sale, back on the void" rather than showing nothing;
+ *   * only the CASH tender touches the drawer, and it decrements `cash_sales`, the same
+ *     single counter the sale incremented — never also a `cash_movements` row, which
+ *     `v_pos_drawer` would add a second time;
+ *   * the receipt number is never reused or rewritten. `sales_receipt_no_key` is global
+ *     and unique, and a voided document is a document that existed.
+ *
+ * The status guard sits in the UPDATE's own `WHERE status = 'completed'`, so two
+ * simultaneous voids of one sale cannot both "succeed": the loser matches no row and
+ * reports already-voided rather than reversing the money twice.
+ */
+const VOID_STATEMENT = `
+  -- No shared "sale" CTE here. An earlier draft read the sale once through a CTE and
+  -- let the sibling data-modifying CTEs use it; against the live database the stock
+  -- and register CTEs then matched nothing while the status update succeeded, because
+  -- sibling UPDATEs in one statement cannot see each other and the CTE got inlined into
+  -- whichever consumer ran first. So each block carries its own completed-status guard
+  -- against a plain snapshot read. Same rule everywhere, no invisible interplay — and
+  -- block agrees, or none of them does.
+  WITH restored AS (
+    UPDATE stock_levels sl
+       SET on_hand = sl.on_hand + si.quantity_base
+      FROM sale_items si
+      JOIN sales s ON s.id = si.sale_id
+     WHERE si.sale_id = $1
+       AND s.status = 'completed'
+       AND sl.product_id = si.product_id
+       AND sl.branch_id = $4::uuid
+     RETURNING sl.product_id, si.quantity_base
+  ),
+  movements AS (
+    INSERT INTO stock_movements (product_id, branch_id, quantity, type, reference, note, staff_id)
+    SELECT r.product_id, $4::uuid, r.quantity_base, 'return', $5, $3::text, $2
+      FROM restored r
+     RETURNING id
+  ),
+  cash AS (
+    SELECT COALESCE(sum(sp.amount), 0) AS total
+      FROM sale_payments sp
+     WHERE sp.sale_id = $1
+       AND sp.method = 'cash'
+  ),
+  drawer AS (
+    UPDATE registers r
+       SET cash_sales = r.cash_sales - c.total
+      FROM cash c
+     WHERE r.id = $6::uuid
+     RETURNING r.id
+  ),
+  voided AS (
+    UPDATE sales
+       SET status = 'voided', voided_at = now(), voided_by = $2, void_reason = $3
+     WHERE id = $1
+       AND status = 'completed'
+     RETURNING id, receipt_no, total
+  )
+  SELECT v.id, v.receipt_no, v.total,
+         COALESCE((SELECT sum(quantity_base) FROM restored), 0)  AS units_restored,
+         (SELECT count(*) FROM movements)                        AS movement_count,
+         COALESCE((SELECT total FROM cash), 0)                   AS cash_reversed,
+         (SELECT count(*) FROM drawer)                           AS drawer_touched,
+         (SELECT count(*) FROM voided)                           AS applied
+    FROM voided v`
+
+export type VoidOutcome = {
+  id: string
+  receiptNo: string
+  total: string
+  unitsRestored: string
+  cashReversed: string
+  voidedAt: string
+}
+
+/**
+ * @param reason Required, and stored on the sale. "Void is not delete" is only a
+ *               control if the row says who and why; a void without a reason is an
+ *               unattributable reversal of money, and the cashier cannot be found
+ *               afterwards because there is nothing to read.
+ */
+export async function voidSale(
+  principal: Principal,
+  saleId: string,
+  reason: string,
+): Promise<VoidOutcome> {
+  return withTransaction(async (client) => {
+    const found = await client.query<{
+      id: string
+      receipt_no: string
+      status: string
+      total: string
+      staff_id: string | null
+      branch_id: string
+      register_id: string | null
+      created_at: Date
+      void_window_minutes: string | null
+      staff_name: string | null
+    }>(
+      `SELECT s.id, s.receipt_no, s.status, s.total, s.staff_id, s.branch_id, s.register_id,
+              s.created_at, t.void_window_minutes, st.name AS staff_name
+         FROM sales s
+         LEFT JOIN pos_terminals t ON t.id = s.terminal_id
+         LEFT JOIN staff st ON st.id = s.staff_id
+        WHERE s.id = $1
+          AND s.branch_id = $2
+        -- Locks the document for the rest of this transaction. The lock is narrowed to
+        -- the sales alias because the join reaches into pos_terminals and staff; locking
+        -- those as well would let a void block an unrelated edit of the till settings.
+        FOR UPDATE OF s`,
+      [saleId, principal.branchId],
+    )
+
+    // Another branch's sale answers exactly like a sale that does not exist. A
+    // different message would turn this endpoint into a way to ask whether an id is
+    // somebody else's.
+    if (found.rowCount === 0) throw new ApiError('NOT_FOUND', 'There is no sale with that reference.')
+    const sale = found.rows[0]
+
+    const mayVoidAny = listAllows(principal.permissions, PERMISSION.salesVoid)
+    const mayVoidOwn = listAllows(principal.permissions, PERMISSION.salesVoidOwn) && sale.staff_id === principal.staffId
+    if (!mayVoidAny && !mayVoidOwn) {
+      throw ApiError.forbidden(PERMISSION.salesVoid, await rolesHolding(PERMISSION.salesVoid))
+    }
+
+    if (sale.status === 'voided') {
+      throw new ApiError('ALREADY_VOIDED', `Receipt ${sale.receipt_no} was already voided. Nothing was changed.`)
+    }
+    if (sale.status !== 'completed') {
+      throw new ApiError('CONFLICT', `A sale with status ${sale.status} cannot be voided here.`)
+    }
+
+    // Only the "own sale" grant is bounded by the till's window. An unbounded
+    // own-void would let a cashier undo their own mistake at close, after the drawer
+    // count that already accounted for it.
+    if (!mayVoidAny) {
+      const minutes = Number(sale.void_window_minutes ?? 0)
+      const ageMs = new Date().getTime() - new Date(sale.created_at).getTime()
+      if (minutes > 0 && ageMs > minutes * 60_000) {
+        throw new ApiError(
+          'CONFLICT',
+          `Receipt ${sale.receipt_no} is outside the ${minutes}-minute void window. Ask a manager to void it.`,
+        )
+      }
+    }
+
+    const written = await client.query<{
+      id: string
+      receipt_no: string
+      total: string
+      units_restored: string
+      movement_count: number
+      cash_reversed: string
+      drawer_touched: number
+      applied: number
+    }>(VOID_STATEMENT, [saleId, principal.staffId, reason, sale.branch_id, sale.receipt_no, sale.register_id])
+
+    const result = written.rows[0]
+    // The guard lives in the UPDATE, so the honest signal is "nothing was applied",
+    // not a status guess made before the write.
+    if (!result || Number(result.applied) === 0) {
+      throw new ApiError('ALREADY_VOIDED', 'That sale was just voided by someone else. Nothing was changed.')
+    }
+
+    await auditIn(client, {
+      staffId: principal.staffId,
+      action: 'sale.voided',
+      target: `sale:${sale.id}`,
+      metadata: {
+        receipt_no: sale.receipt_no,
+        total: sale.total,
+        reason,
+        units_restored: result.units_restored,
+        cash_reversed: result.cash_reversed,
+        original_cashier: sale.staff_name,
+      },
+    })
+
+    // The counter's own log: an amount and a name, because this is the row an auditor
+    // samples when the shift does not balance.
+    await posAuditIn(client, {
+      terminalId: null,
+      branchId: sale.branch_id,
+      kind: 'void',
+      actorId: principal.staffId,
+      actorName: principal.name,
+      amount: sale.total,
+      reference: sale.receipt_no,
+      detail: `${reason}${sale.staff_name ? ` · original cashier ${sale.staff_name}` : ''}`,
+    })
+
+    return {
+      id: result.id,
+      receiptNo: result.receipt_no,
+      total: result.total,
+      unitsRestored: result.units_restored,
+      cashReversed: result.cash_reversed,
+      voidedAt: new Date().toISOString(),
+    }
+  })
+}
+
+/** Local calendar day as `YYYY-MM-DD`. Built by hand rather than by toLocaleDateString so it cannot depend on ICU data. */
+function localDay(date = new Date()): string {
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${date.getFullYear()}-${month}-${day}`
+}
+
+const SALE_STATEMENT = `
+  WITH input AS (
+    SELECT (o ->> 'productId')::uuid      AS product_id,
+           (o ->> 'quantity')::numeric    AS quantity,
+           (o ->> 'unitId')::uuid         AS unit_id,
+           COALESCE((o ->> 'discount')::numeric, 0) AS line_discount
+      FROM jsonb_array_elements($2::jsonb) AS o
+  ),
+  -- Prices come from the catalogue and the pack ratio, never from the request.
+  priced AS (
+    SELECT i.product_id,
+           i.quantity,
+           i.unit_id,
+           COALESCE(pu.fraction, 1)                            AS fraction,
+           bu.name                                             AS base_unit_name,
+           u.name                                              AS unit_name,
+           -- Same expression the generated column on sale_items uses, so the figure
+           -- taken off the shelf and the figure stored on the line cannot drift apart.
+           round(i.quantity * COALESCE(pu.fraction, 1), 3)     AS quantity_base,
+           round(p.price * COALESCE(pu.fraction, 1), 2)        AS unit_price,
+           round(i.quantity * p.price * COALESCE(pu.fraction, 1), 2) AS gross_line,
+           i.line_discount,
+           round(i.quantity * p.price * COALESCE(pu.fraction, 1) - i.line_discount, 2) AS line_total,
+           round(p.cost / NULLIF(COALESCE(pu.fraction, 1), 0), 4) AS base_unit_cost
+      FROM input i
+      JOIN products p ON p.id = i.product_id
+      LEFT JOIN product_units pu ON pu.product_id = p.id AND pu.unit_id = i.unit_id
+      LEFT JOIN units bu ON bu.id = p.unit_id
+      LEFT JOIN units u  ON u.id = COALESCE(i.unit_id, p.unit_id)
+     WHERE p.status = 'active'
+       AND p.archived_at IS NULL
+  ),
+  -- Anything whose line cannot be priced is a bad id or an archived product.
+  unpriced AS (
+    SELECT count(*) AS n
+      FROM input i
+     WHERE NOT EXISTS (SELECT 1 FROM priced pr WHERE pr.product_id = i.product_id)
+  ),
+  money AS (
+    SELECT round(COALESCE(sum(line_total), 0), 2)     AS goods,
+           round(COALESCE(sum(line_discount), 0), 2)  AS discounts,
+           COALESCE(count(*), 0)::int                 AS line_count
+      FROM priced
+  ),
+  taxed AS (
+    SELECT m.goods,
+           m.discounts,
+           m.line_count,
+           -- Inclusive: the tax is the portion already inside the shelf price.
+           CASE WHEN $6::boolean
+                THEN round(m.goods * $5::numeric / (100 + $5::numeric), 2)
+                ELSE round(m.goods * $5::numeric / 100, 2)
+           END AS tax_amount
+      FROM money m
+  ),
+  sale AS (
+    INSERT INTO sales (receipt_no, branch_id, register_id, customer_id, staff_id, terminal_id,
+                       channel, subtotal, discount, line_discount, tax, tax_rate, tax_inclusive,
+                       vat_type_id, total, status, sale_on, idempotency_key)
+    SELECT $3, $1, $4, $7::uuid, $8, $9::uuid, 'in_store',
+           round(t.goods - t.tax_amount, 2),
+           t.discounts, t.discounts, t.tax_amount, $5::numeric, $6::boolean, $10::uuid,
+           round(t.goods, 2),
+           'completed', $11::date, $12
+      FROM taxed t
+     RETURNING id, subtotal, discount, tax, total, receipt_no, sale_on
+  ),
+  items AS (
+    -- quantity_base is deliberately absent: it is a GENERATED column,
+    -- round(quantity * fraction, 3), in all four line tables. Writing it aborts the
+    -- statement, and a second copy of the pack math could disagree with the
+    -- database's own.
+    INSERT INTO sale_items (sale_id, product_id, quantity, unit_id, unit_name, fraction,
+                            base_unit_name, unit_price, discount, line_total, base_unit_cost)
+    SELECT s.id, pr.product_id, pr.quantity, pr.unit_id, pr.unit_name, pr.fraction,
+           pr.base_unit_name, pr.unit_price, pr.line_discount,
+           pr.line_total, pr.base_unit_cost
+      FROM sale s, priced pr
+     RETURNING id
+  ),
+  -- The reserve IS the guard: no separate check-then-write, so two counters cannot
+  -- both sell the last unit.
+  -- Stock is held in BASE units, so the reserve must be in base units too.
+  -- quantity_base is the generated round(quantity * fraction, 3): selling one carton
+  -- of 24 takes 24 off the shelf, not 1. Deducting the sold quantity instead is
+  -- invisible whenever the unit IS the base unit, because fraction 1 makes the two
+  -- equal — which is precisely why it survives tests that only ring single pieces.
+  deducted AS (
+    UPDATE stock_levels sl
+       SET on_hand = sl.on_hand - pr.quantity_base
+      FROM priced pr
+     WHERE sl.product_id = pr.product_id
+       AND sl.branch_id = $1
+       AND sl.on_hand >= pr.quantity_base
+     RETURNING sl.product_id, pr.quantity_base, sl.on_hand
+  ),
+  movements AS (
+    INSERT INTO stock_movements (product_id, branch_id, quantity, type, reference, note, staff_id)
+    SELECT d.product_id, $1, -d.quantity_base, 'sale', $3, $13::text, $8
+      FROM deducted d
+     RETURNING id
+  ),
+  payments AS (
+    INSERT INTO sale_payments (sale_id, method, amount, reference, paid_on)
+    SELECT s.id, (p ->> 'method')::payment_method, (p ->> 'amount')::numeric,
+           NULLIF(p ->> 'reference', ''), $11::date
+      FROM sale s, jsonb_array_elements($14::jsonb) AS p
+     RETURNING method, amount
+  ),
+  -- The drawer moves in this statement too, rather than in a follow-up write from
+  -- JavaScript. It is part of the same business event, so it belongs to the same
+  -- atomic unit; and a step that lives outside the statement is a step that can be
+  -- forgotten by the next person who copies this query.
+  cashed AS (
+    SELECT COALESCE(sum((p ->> 'amount')::numeric), 0) AS total
+      FROM jsonb_array_elements($14::jsonb) AS p
+     WHERE p ->> 'method' = 'cash'
+  ),
+  drawer AS (
+    UPDATE registers r
+       SET cash_sales = r.cash_sales + c.total
+      FROM cashed c
+     WHERE r.id = $4::uuid
+     RETURNING r.id
+  ),
+  shortage AS (
+    SELECT (SELECT count(*) FROM priced) - (SELECT count(*) FROM deducted) AS missing_lines,
+           (SELECT count(*) FROM priced)  - (SELECT count(*) FROM items)    AS unpriced_lines,
+           (SELECT n FROM unpriced)                                        AS bad_product_lines
+  )
+  SELECT s.id, s.receipt_no, to_char(s.sale_on, 'YYYY-MM-DD') AS sale_on,
+         s.subtotal, s.discount, s.tax, s.total,
+         COALESCE((SELECT jsonb_agg(jsonb_build_object('method', p.method::text, 'amount', p.amount::text)) FROM payments p), '[]'::jsonb) AS tenders,
+         sh.missing_lines, sh.unpriced_lines, sh.bad_product_lines,
+         (SELECT count(*) FROM movements)  AS movement_count,
+         (SELECT count(*) FROM payments)   AS payment_count,
+         (SELECT COALESCE(sum(amount), 0) FROM payments) AS paid,
+         (SELECT COALESCE(total, 0) FROM cashed)         AS cash_taken,
+         (SELECT count(*) FROM drawer)                   AS drawer_touched
+    FROM sale s, shortage sh`
+
+export async function createSale(
+  principal: Principal,
+  input: CreateSaleInput,
+  idempotencyKey: string,
+): Promise<SaleReceipt> {
+  const today = localDay()
+  const saleOn = input.saleOn ?? today
+  if (saleOn > today) throw new ApiError('VALIDATION_ERROR', 'A sale cannot be dated in the future.')
+
+  if (saleOn !== today && !listAllows(principal.permissions, PERMISSION.salesBackdate)) {
+    throw ApiError.forbidden(PERMISSION.salesBackdate, await rolesHolding(PERMISSION.salesBackdate))
+  }
+
+  return withTransaction(async (client) => {
+    // --- the day must belong to an open period ---------------------------
+    const period = await client.query<{ status: string; ends_on: Date }>(
+      `SELECT status, ends_on FROM accounting_periods
+        WHERE (branch_id = $1 OR branch_id IS NULL)
+          AND $2::date >= starts_on AND $2::date <= ends_on
+        ORDER BY branch_id NULLS LAST`,
+      [principal.branchId, saleOn],
+    )
+    if (period.rowCount === 0) {
+      throw new ApiError('VALIDATION_ERROR', 'No accounting period covers that date. Open it first.')
+    }
+    if (period.rows[0].status !== 'open') {
+      throw ApiError.periodClosed(localDay(period.rows[0].ends_on))
+    }
+
+    // --- the counter must be the caller's, and must be sellable ----------
+    const terminal = await client.query<{
+      id: string
+      name: string
+      receipt_prefix: string
+      tax_rate: string
+      vat_type_id: string | null
+      tax_inclusive: boolean
+      require_shift: boolean
+      max_discount_percent: string
+    }>(
+      `SELECT id, name, receipt_prefix, tax_rate, vat_type_id, tax_inclusive, require_shift, max_discount_percent
+         FROM pos_terminals
+        WHERE id = $1 AND branch_id = $2 AND is_active`,
+      [input.terminalId, principal.branchId],
+    )
+    if (terminal.rowCount === 0) throw new ApiError('NOT_FOUND', 'That counter is not available in your branch.')
+    const till = terminal.rows[0]
+
+    // --- a register is required when the till says so, and must be open ---
+    const registerId: string | null = input.registerId ?? null
+    if (till.require_shift) {
+      if (!registerId) throw new ApiError('VALIDATION_ERROR', 'Open the register before selling.')
+      const open = await client.query(
+        `SELECT id FROM registers WHERE id = $1 AND branch_id = $2 AND status = 'open'`,
+        [registerId, principal.branchId],
+      )
+      if (open.rowCount === 0) throw new ApiError('CONFLICT', 'That register is not open.')
+    }
+
+    // --- discounts beyond the till's ceiling need the manager grant ------
+    if (!listAllows(principal.permissions, PERMISSION.salesDiscount)) {
+      const ceiling = Number(till.max_discount_percent)
+      const prices = await client.query<{ id: string; price: string }>(
+        `SELECT id, price FROM products WHERE id = ANY($1::uuid[])`,
+        [input.lines.map((line) => line.productId)],
+      )
+      const byId = new Map(prices.rows.map((row) => [row.id, Number(row.price)]))
+      for (const line of input.lines) {
+        const unit = byId.get(line.productId)
+        if (unit === undefined || line.discount === 0) continue
+        const gross = unit * line.quantity
+        if (gross > 0 && (line.discount / gross) * 100 > ceiling) {
+          throw ApiError.forbidden(PERMISSION.salesDiscount, await rolesHolding(PERMISSION.salesDiscount))
+        }
+      }
+    }
+
+    // --- the receipt number is allocated by the database ------------------
+    // `next_receipt_number` is an UPDATE … RETURNING, so concurrent sales on this
+    // terminal serialise on that one row and no two documents can share a number.
+    const sequence = await client.query<{ n: string }>('SELECT next_receipt_number($1) AS n', [till.id])
+    const receiptNo = `${till.receipt_prefix}-${sequence.rows[0].n}`
+
+    const written = await client.query<{
+      id: string
+      receipt_no: string
+      sale_on: string
+      subtotal: string
+      discount: string
+      tax: string
+      total: string
+      tenders: { method: string; amount: string }[]
+      missing_lines: number
+      unpriced_lines: number
+      bad_product_lines: number
+      movement_count: number
+      payment_count: number
+      paid: string
+      cash_taken: string
+      drawer_touched: number
+    }>(SALE_STATEMENT, [
+      principal.branchId,
+      JSON.stringify(input.lines.map((line) => ({
+        productId: line.productId,
+        quantity: String(line.quantity),
+        unitId: line.unitId ?? null,
+        discount: String(line.discount),
+      }))),
+      receiptNo,
+      registerId,
+      till.tax_rate,
+      till.tax_inclusive,
+      input.customerId ?? null,
+      principal.staffId,
+      input.terminalId,
+      till.vat_type_id,
+      saleOn,
+      idempotencyKey,
+      `sale ${receiptNo}`,
+      JSON.stringify(input.payments.map((payment) => ({ method: payment.method, amount: String(payment.amount), reference: payment.reference ?? null }))),
+    ])
+
+    const sale = written.rows[0]
+    if (!sale) throw new ApiError('INTERNAL', 'The sale was not written.')
+
+    // Every refusal below happens inside the transaction, so the allocated receipt
+    // number, the stock and the movements all unwind together.
+    if (Number(sale.bad_product_lines) > 0 || Number(sale.unpriced_lines) > 0) {
+      throw new ApiError('VALIDATION_ERROR', 'One of the items is not sellable here.')
+    }
+    if (Number(sale.missing_lines) > 0) {
+      throw new ApiError('INSUFFICIENT_STOCK', 'There is not enough stock for one of the lines.')
+    }
+    if (Number(sale.payment_count) !== input.payments.length) {
+      throw new ApiError('VALIDATION_ERROR', 'One of the tenders is not accepted here.')
+    }
+    if (toCents(sale.paid) !== toCents(sale.total)) {
+      throw new ApiError('VALIDATION_ERROR', 'The tendered amount does not match the total.')
+    }
+
+    // The drawer moved INTO the statement above, so there is deliberately no write
+    // here. Adding one would count the same notes twice: `v_pos_drawer` sums
+    // `registers.cash_sales` together with the manual in/out movements, so a sale
+    // recorded in both places makes the drawer look long by its own takings at close.
+    const cashTaken = Number(sale.cash_taken)
+    if (cashTaken > 0 && !registerId) {
+      // Cash was taken but no register was given: the money exists and nowhere in the
+      // shop's drawer math does it appear. That is a shift that cannot be closed, so
+      // it is refused rather than recorded.
+      throw new ApiError(
+        'VALIDATION_ERROR',
+        'Cash tenders need a register, or the drawer cannot be reconciled at close.',
+      )
+    }
+
+    await auditIn(client, {
+      staffId: principal.staffId,
+      action: 'sale.created',
+      target: `sale:${sale.id}`,
+      metadata: {
+        receipt_no: sale.receipt_no,
+        total: sale.total,
+        cash: cashTaken,
+        register_id: registerId,
+        backdated: saleOn !== today,
+      },
+    })
+
+    return {
+      id: sale.id,
+      receiptNo: sale.receipt_no,
+      saleOn: sale.sale_on,
+      subtotal: sale.subtotal,
+      discount: sale.discount,
+      tax: sale.tax,
+      total: sale.total,
+      payments: input.payments.map((payment) => ({ method: payment.method, amount: String(payment.amount) })),
+    }
+  })
+}

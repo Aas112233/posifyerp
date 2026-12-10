@@ -56,8 +56,10 @@ operation loads a whole table; and nothing is claimed that was not proven.**
   Never write "tested", "works", "fixed" or "should be fine" without a command output or a
   described manual run. Partial verification is stated as partial.
 - **Never invent what you can look up.** Dependencies: `package.json`. Columns and enums:
-  `db/schema.sql`. Next.js 16 behaviour: `node_modules/next/dist/docs/`. Component props: the
-  component file. A guessed API is a defect with extra steps.
+  `db/migrations/*.sql` is the truth and `db/schema.sql` is a generated readable snapshot of
+  it (`npm run db:export`; never hand-edit it) — see `db/README.md`. Next.js 16 behaviour:
+  `node_modules/next/dist/docs/`. Component props: the component file. A guessed API is a
+  defect with extra steps.
 - **Do not add a dependency to save 30 lines.** Every one is yours to maintain forever.
 
 ## Domain rules — money
@@ -101,18 +103,34 @@ These are the rules that make this accounting software rather than a form over a
 
 ## Data layer: honest current state
 
-There is no backend yet. Domain state lives in `createCollection()` arrays seeded from
-`src/lib/data/mock.ts`, and `src/lib/data/store.ts` is the documented swap point ("when the
-backend lands, `add()` becomes an API call + refetch"). `db/schema.sql` is the Postgres design
-this UI is rehearsing against — treat it as the contract, and update it in the same change as
-any field you add to a domain type.
+**What is real.** `/api/v1` and the data access layer in `src/lib/server/` run against the
+local PostgreSQL database, and `npm run verify` proves it over HTTP: password sign-in with
+lockout and rehash-on-login, stored revocable sessions, RBAC decided per request from
+`role_permissions`, Origin + `Sec-Fetch-Site` + custom-header CSRF defences, rate limits, and
+the money path — `POST /api/v1/sales` and `POST /api/v1/sales/:id/void`, one transaction each,
+behind an idempotency key the database claims with a primary key. Read `docs/backend.md`
+before adding an endpoint and `db/README.md` before touching the schema.
 
-Therefore every new list must be written so it survives the move:
+**What is not.** Most screens still render from `createCollection()` arrays seeded from
+`src/lib/data/mock.ts`, and `src/lib/data/store.ts` is still their documented swap point. They
+are not reading the tables the API writes. That move is gated by `cacheComponents: true` — a
+server component may not read `cookies()` outside a `Suspense` boundary, so wiring a page to
+the session means restructuring the page, which is its own change and not a side effect of a
+feature. `src/app/api/reports/**` predates the backend: it answers from the in-memory
+warehouse and has no authentication. Loyalty earning and gift-card tenders are refused at the
+contract boundary, which is *not* the same as being impossible in the schema.
+
+So every new client-side list must still be written so it survives the move:
 
 - reads behind a function (`balanceOf(id)`), not `.get().filter(...)` sprinkled in components;
 - ids and codes, not display strings, as the join key;
 - derived values that could get expensive are documented as such;
 - a list's cost must not be "the number of rows in the store".
+
+And when you do move a screen: the server decides the numbers. A contract that accepts a
+price, a total, a branch or a staff id from the browser is not a client with a bug — it is a
+till that sells anything for a cent and lets one branch ring up another's takings. Derive all
+of it from the session and the catalogue.
 
 ## Units — base units in the ledger, one conversion at each edge
 
@@ -200,14 +218,21 @@ Money is the mirror image, and the asymmetry is the whole point:
 
 ## Verification
 
-No test runner is configured — `npm run` only offers `dev`, `build`, `lint`, `start`. Do not
-claim tests exist or were run.
+There is a suite now, and it needs no runner: `verify:money` drives the money statements
+against the database, `verify` drives real HTTP against a running app. Both are headless — the
+owner checks the UI himself, so nothing in this repo starts a browser.
 
 ```powershell
-npm run lint       # npx eslint <touched paths> is fine; the whole tree may be dirty from others
+npm run lint          # npx eslint <touched paths> is fine; the whole tree may be dirty from others
 npx tsc --noEmit --incremental false -p tsconfig.json
-npm run build      # the real gate: compiles, prerenders and type-checks
+npm run build         # the real gate: compiles, prerenders and type-checks
+npm run db:migrate    # then npm run db:seed, once, on a fresh database
+npm run verify:money  # stock, drawer and ledger figures — no server needed
+npm run verify        # 46 checks over HTTP. Needs `npm run dev` or `npm start` already up
 ```
+
+A claim about the backend should quote one of these commands and its output, not a description
+of what the code appears to do.
 
 - `npx tsc --noEmit` **can report success while the tree is broken**: `tsconfig.json` sets
   `incremental: true` and `tsconfig.tsbuildinfo` replays stale diagnostics. Delete that file or
@@ -216,9 +241,21 @@ npm run build      # the real gate: compiles, prerenders and type-checks
   paths means another build is mid-flight, not that your code is broken.
 - Expect other work in the tree. Errors in files you never opened are not yours to fix silently:
   say which errors are yours, which are pre-existing, and stop there.
-- If you changed a money path, walk it by hand at least once: sell, redeem, void, then check both
-  ledgers and the drawer. Say that you did, or that you did not.
-- Adding a real test runner is welcome and should be proposed as its own change, not smuggled in.
+- If you changed a money path, prove it at the database rather than in the UI: `verify:money`
+  extracts the shipped statement strings out of `services/sales.ts` and asserts the stock,
+  drawer and ledger figures after sell **and** after void — so it cannot pass against a query
+  the application does not use. Added a rule it does not cover? Extend it. A check that lives
+  only in whoever wrote the code is not a regression test.
+- `npm run verify` waits out 61 seconds twice, because it deliberately spends sign-in attempts
+  against the real per-address limit; loosening the limiter "for the tests" means the number
+  that protects the shop is never the number that is verified. It never starts or stops a
+  server: the app compares each request's Origin against `POSIFY_APP_URL`, so a verifier that
+  booted its own copy would be refused by the control under test and could report green while
+  measuring nothing.
+- The suite's staff fixtures are permanent by design and its teardown leaves `pos_audit_events`
+  alone. A test that has to bypass a control to clean up after itself has already failed.
+- A real test runner is still welcome as its own proposed change. These scripts are a suite, not
+  a runner: no coverage, no watch mode, no per-file isolation.
 
 ## Environment
 

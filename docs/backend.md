@@ -1,0 +1,291 @@
+# Posify backend
+
+The server half of the application: `/api/v1`, the data access layer under
+`src/lib/server/`, and the database rules it depends on. `db/README.md` covers the schema
+side; this file covers requests, contracts and the security decisions.
+
+## What is real, and what is not
+
+Stated first, because `AGENTS.md` claimed for a long time that there was no backend and a
+reader needs to know which sentence to trust today.
+
+**Real and verified against the live database** (`npm run verify`, 46 checks over HTTP):
+
+- Password sign-in for web staff, with lockout, rehash-on-login, session issue / rotation /
+  revocation, sign-out (this device or every device), a password change that ends every
+  session, and `/me`.
+- Server-side RBAC from `role_permissions`, resolved per request. The client's permission
+  checks are cosmetic; nothing depends on them.
+- The money path: `POST /api/v1/sales` and `POST /api/v1/sales/:id/void`, each one
+  transaction, each behind an idempotency key that is honoured rather than merely accepted.
+- Session cookie, CSRF defences, rate limiting, security headers, least-privilege DB role.
+
+**Not real yet**:
+
+- Roughly forty screens still render from the client-side collections in `src/lib/data/`.
+  They are not reading the tables this API writes. Moving them is its own refactor, gated by
+  `cacheComponents: true` — `cookies()` cannot be read in a page outside a `<Suspense>`
+  boundary, and that is a build error, not a warning. See *Why an API boundary* below.
+- Loyalty earning and redemption: `loyalty_entries` exists and nothing writes it. The earn
+  rate and gross-versus-net-of-VAT are the shop's decision.
+- Gift-card and store-credit tenders: refused by name at the contract boundary, **not** by
+  the schema. `sale_payments` has no column naming which card was spent; see
+  `db/README.md` → *Known gaps*.
+- `GET /api/reports` and `/api/reports/[report]` predate this backend and read the in-memory
+  warehouse. They do not use the harness in this file and have no authentication.
+- No scheduler: session and idempotency purges exist as functions and are never called.
+
+## Shape of the code
+
+```
+src/
+  proxy.ts                     stateless gate + security headers (Next 16's rename of middleware)
+  app/api/v1/                  route handlers — thin, and only decisions about *who may ask*
+    auth/{sign-in,sign-out,me,password/change}/route.ts
+    sales/route.ts             GET list, POST create
+    sales/[id]/void/route.ts   POST void
+  lib/server/                  the data access layer. `import 'server-only'` in every file
+    env.ts                     the only reader of process.env
+    db/pool.ts                 one Pool, timeouts, withTransaction
+    http/route.ts              apiRoute / publicRoute — the pipeline every endpoint runs
+    http/envelope.ts           the one success shape, the one error shape, cursors
+    http/errors.ts             the one error taxonomy + Postgres → API translation
+    contracts/                 zod schemas: what a caller may send, and nothing else
+    services/                  the domain: auth.ts, sales.ts. Money statements live here
+    security/                  password, session, rbac, ratelimit, idempotency, tokens
+    audit.ts                   activity_log + pos_audit_events
+  lib/cookie-names.ts          shared with proxy.ts, imports nothing
+  lib/permission-match.ts      the matcher, shared with the client
+```
+
+The rules that keep it that way:
+
+- **Only the DAL touches `process.env`, and only `env.ts` touches it.** The Next.js
+  [data-security guide](https://nextjs.org/docs/app/guides/data-security) makes this a rule
+  rather than a style, and the reason is concrete: an unasserted `process.env.X!` is a crash
+  at 08:00 on the first till of the day, and a default you forgot you wrote is a security
+  setting nobody chose.
+- **Every entry point re-checks authentication.** A gate on a page says nothing about the
+  endpoint beside it. `apiRoute` authenticates on every call; nothing inherits a decision.
+- **Handlers return data, never rows and never a `Response`.** DTOs are written field by
+  field, so a new column on `staff` cannot reach a browser by accident. A handler that built
+  its own `Response` would leave the replay cache holding a status code and no body.
+- **`server-only` on every module under `lib/server/`.** An accidental import from a client
+  component fails the build instead of shipping `pg` to a browser.
+
+## Why an API boundary rather than Server Actions
+
+Both are legitimate in Next 16. Three things decided it here:
+
+1. `next.config.ts` sets `cacheComponents: true`. In that mode a server component may not
+   read `cookies()` outside a `Suspense` boundary, so wiring forty existing screens to the
+   session means restructuring forty screens. `/api/v1` costs nothing to add and works for
+   every consumer.
+2. The POS terminal and any future integration are not React components. A money API that
+   only exists as a form action cannot be called by the till.
+3. One boundary means one place that reports refusals. `middleware`-era documentation and the
+   [Next.js security cheat sheet](https://cheatsheetseries.owasp.org/cheatsheets/Nextjs_Security_Cheat_Sheet.html)
+   both point the same way: keep the decision in a layer you can enumerate. See also the
+   official [authentication with Cache Components](https://nextjs.org/docs/app/guides/authentication-with-cache-components)
+   guide for the constraint in (1).
+
+`src/proxy.ts` therefore does almost nothing on purpose. Next 16 renamed `middleware` to
+`proxy` and states that it runs outside the render path, should be cheap, and may run at the
+edge — so it cannot ask the database whether `app_sessions.revoked_at` is set. A gate that
+cannot do that is not an authorisation check; it is a redirect. It decides one fact a proxy
+can know — the absence of a cookie — and puts security headers on the way out.
+
+## The request pipeline
+
+`apiRoute` runs these steps in this order, and the order is the design:
+
+| # | Step | Why here |
+| --- | --- | --- |
+| 1 | request id | every later failure must be traceable to one log line; returned as `x-request-id` |
+| 2 | Origin / `Sec-Fetch-Site` / `x-posify-request` on unsafe methods | refuse cross-site intent before touching anything |
+| 3 | body size → JSON parse → zod | an unbounded body is a memory DoS; validating before authorising would let an anonymous caller spend CPU on someone else's schema |
+| 4 | authentication | who is this |
+| 5 | authorisation | may they do this at all |
+| 6 | rate limit | counted against the authenticated identity, not a spoofable header |
+| 7 | idempotency claim | **before** the first write. After the handler it is a receipt, not a lock |
+| 8 | handler | the only step that knows the domain |
+| 9 | mapping | any thrown value becomes the one error envelope |
+
+`publicRoute` is a separate function, not an option, so "this endpoint is anonymous" is a
+visible decision in the route file. The default requires a principal. It shares steps 1–3
+and 9, and takes no idempotency key: the claim is keyed by staff id and an anonymous caller
+has none — sign-in has no side effect beyond an audit row and a session a second call would
+replace.
+
+A 4xx releases the idempotency claim, because it is provably before the first write. A 5xx
+leaves it held: the outcome is unknown, and releasing a claim on an unknown outcome is how a
+duplicate sale gets through.
+
+## The contract
+
+Success — every endpoint, always:
+
+```json
+{ "data": … , "meta": { … } }
+```
+
+Failure — every endpoint, always:
+
+```json
+{ "error": {
+    "code": "INSUFFICIENT_STOCK",
+    "message": "There is not enough stock for one of the lines.",
+    "retryable": false,
+    "details": { … },
+    "requestId": "01J…"
+} }
+```
+
+`retryable` is explicit rather than inferred from a status range: 4xx means "sending this
+again will fail again", 5xx means "we do not know whether it happened", and at a counter that
+difference decides whether the cashier presses retry or asks for the receipt.
+
+| Code | Status | Means |
+| --- | --- | --- |
+| `MALFORMED_REQUEST` | 400 | unreadable body, wrong content type, too large |
+| `UNAUTHENTICATED` | 401 | no session, or a revoked/expired one → go to sign-in |
+| `FORBIDDEN` | 403 | known caller, missing grant. The message names the permission and which roles hold it |
+| `NOT_FOUND` | 404 | also answers "it exists in another branch", so receipt ids cannot be enumerated |
+| `METHOD_NOT_ALLOWED` | 405 | reserved: Next answers 405 itself for a method a route file does not export |
+| `CONFLICT` | 409 | unique/FK/check violation translated; `REQUEST_IN_PROGRESS` is the concurrent duplicate |
+| `ALREADY_VOIDED` / `PERIOD_CLOSED` / `INSUFFICIENT_STOCK` / `INSUFFICIENT_BALANCE` | 409 | the state forbids it, in the words a cashier can repeat |
+| `VALIDATION_ERROR` | 422 | shape or semantics, including a missing `Idempotency-Key` |
+| `IDEMPOTENCY_KEY_REUSED` | 422 | same key, different payload — a client bug, and it fails loudly |
+| `RATE_LIMITED` / `LOCKED_OUT` | 429 | `Retry-After` is authoritative; the lockout countdown is computed from the attempt rows, not hard-coded |
+| `TIMEOUT` | 500 | `statement_timeout` fired: narrow the dates |
+| `DB_UNAVAILABLE` | 503 | capacity or connectivity; safe to retry a read, unknown for a write |
+| `INTERNAL` | 500 | never a leak — the driver's message can contain a fragment of the query |
+
+List reads are keyset pages: `?limit=&cursor=` where the cursor is an opaque `(created_at,id)`
+position, validated like any other input, and `meta` carries `{ hasMore, nextCursor, pageSize }`.
+There is no `total`, because a `COUNT(*)` over two years of sales is not a price worth paying
+on every page press. Default 50, maximum 200.
+
+Response headers: `x-request-id`, `cache-control: private, no-store` on every API answer, and
+`x-idempotency-original-status` on a replay so a client can tell "your 201, replayed" from
+"this was always a 200". A replay never answers 201.
+
+## Endpoints
+
+| Endpoint | Auth | Permission | Idempotent | Rate |
+| --- | --- | --- | --- | --- |
+| `POST /api/v1/auth/sign-in` | anonymous | — | no (safe to retry) | 10 / min per address, 5 / 15 min per account |
+| `POST /api/v1/auth/sign-out` | session | — | no | — |
+| `GET /api/v1/auth/me` | session | — | no | — |
+| `POST /api/v1/auth/password/change` | session | — | no | — |
+| `GET /api/v1/sales` | session | `sales.view` **or** `sales.view_own` | no | — |
+| `POST /api/v1/sales` | session | `sales.create` | **required** | 120 / min |
+| `POST /api/v1/sales/:id/void` | session | `sales.void`, or `sales.void_own` in the till window | **required** | 60 / min |
+
+Two of these deliberately carry no `permission:` option: `GET /api/v1/sales` (a coarse gate
+would lock out `sales.view_own` holders who are entitled to it) and the void route (own-void
+inside the window is allowed and a single-permission check would refuse it). Where a rule is
+finer than one flag, the service enforces it and refuses with the right wording.
+
+**`POST /api/v1/sales`** — `{ terminalId, registerId?, customerId?, saleOn?, lines[], payments[] }`.
+No price, no total, no tax, no receipt number, no branch, no staff id: all derived by the
+server from its own tables and from the session. A client that could send `unitPrice: 0.01`
+would not have a bug, it would have a till that sells everything for a cent.
+
+Inside one transaction, in this order: the trading day must sit in an **open** accounting
+period; a backdated day needs `sales.backdate`; the terminal must belong to the caller's
+branch and be active; a register is required when the till sets `require_shift`, and must be
+open; a discount above the till's ceiling needs `sales.discount`; the receipt number comes
+from `next_receipt_number()`, an `UPDATE … RETURNING` that serialises concurrent sales on that
+terminal; then one statement writes the header, the lines, the stock reserve
+(`WHERE on_hand >= quantity_base` — the reserve *is* the guard, so two counters cannot both
+sell the last unit), the movements, the payments and the drawer. Everything after it is a
+refusal that unwinds the allocated number along with the rest: unpriceable line, insufficient
+stock, unknown tender, tendered amount ≠ total, or cash taken with no register to put it in.
+
+**`POST /api/v1/sales/:id/void`** — `{ reason }`, 3–500 characters, required and not defaulted:
+a default would satisfy the column and defeat the control. Stock returns by `quantity_base`, a
+`return` movement is written per line, only the cash tender touches the drawer, and the
+`WHERE status = 'completed'` guard inside the update means two simultaneous voids cannot both
+reverse the money — the loser reports `ALREADY_VOIDED`.
+
+## Security decisions and what each one cost
+
+| Decision | Why, and the source |
+| --- | --- |
+| Argon2id, `m=19456 KiB, t=2, p=1`, 32-byte tag | [OWASP Password Storage Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html) parameters. PINs are harder — `m=65536, t=3` — because a 4–6 digit secret has no entropy to protect and the hash must be the expensive part |
+| PHC string format | Algorithm, parameters and salt travel with the hash, so the work factor can rise on next login (`needsRehash`) without a second column and without invalidating anyone's password |
+| Pepper as Argon2's `secret` | A database dump alone must not be enough to start cracking. The key lives in `.env.local`, not in the tables |
+| NFKC normalisation, 12-character minimum, 256 maximum, **no composition rules** | NIST SP 800-63B and OWASP ASVS 5.1.1. Complexity rules produce predictable passwords and lockable-out staff; length is what is measured |
+| Opaque 256-bit session token, SHA-256 at rest | [Session Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html) wants ≥128 bits of CSPRNG entropy. A fast hash is right here because the value is already random — a password hash would be the wrong tool |
+| Stored sessions, not JWT | A cashier at 09:00 can be a former cashier by 17:00. "Their token works until Thursday" is not an answer in a shop. Only the database can end a credential |
+| Idle **and** absolute expiry, both checked every request | Same source. Idle alone keeps an untouched laptop authenticated forever; absolute alone logs a cashier out mid-sale |
+| Rotation with lineage, and revocation of *all* sessions on a replayed rotated token | `revoked_reason='rotated'` exists so a token that comes back after being rotated away is treated as theft. Anything less lets an attacker who is actively using a cookie keep using it |
+| RBAC from `role_permissions` per request, `*` as a real row | Two representations of one fact is the pattern `AGENTS.md` forbids: if `roles.is_owner` also implied access, unchecking a permission on the roles screen would silently do nothing |
+| CSRF by Origin equality + `Sec-Fetch-Site` + a custom header, with `SameSite=Lax` | [CSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html). Three independent checks because each fails open in a different situation: a browser that strips one still trips the next |
+| `HttpOnly`, `Path=/`, `Secure` in production, never in a body or a URL | An XSS bug can still *use* a session; it cannot exfiltrate it for offline use. That is why CSP still matters and is shipped (report-only, see below) |
+| Rate limit in memory, lockout in the database | A lockout that resets when the process restarts is not a lockout: anyone who can bounce the app gets unlimited guesses. The per-IP limiter is not optional either — "no such account" has no row to count against and would otherwise be an unlimited guessing channel |
+| Equal work for an unknown address | Argon2id takes tens of milliseconds and an index miss takes under one. Without a dummy verify, response time alone enumerates the staff register |
+| Timing of the refusal is identical, and the wording is too | `INVALID_CREDENTIALS` for both branches. A different message is an account-discovery oracle wearing a UX decision |
+| CSP written but shipped `-report-only` until `POSIFY_CSP=enforce` | A POS front end has inline styles from Tailwind, an inline theme script, a print stylesheet. Enforcing in one step is how a shop's tills go blank on a Tuesday morning, and a blank till is not a theoretical cost |
+| Least-privilege runtime role, `CONNECTION LIMIT 40`, `statement_timeout 15 s`, `idle_in_transaction_session_timeout 30 s` | Injection reaching the app role can corrupt rows it may touch but cannot install a function. The timeouts are what stop one bad report from holding a lock the counter needs |
+| Transactions retry only `40001` and `40P01` | Those two are provably safe to re-run. Retrying a constraint violation is how a double-charge looks like a success |
+| `x-forwarded-for` used only as a bucket label, truncated | It is whatever the sender claimed unless a proxy we control rewrote it. Behind a reverse proxy this must read the proxy's value, or every per-IP bucket becomes unlimited buckets |
+
+## Configuration
+
+See `.env.example`. `npm run db:setup` writes a working `.env.local` with fresh secrets; the
+validated variables are `DATABASE_URL`, `DATABASE_ADMIN_URL` (owner rights, migration runner
+only), `POSIFY_PASSWORD_PEPPER` (≥32 chars), `POSIFY_APP_URL` (the one origin this deployment
+answers to, must be https in production), and the two session lifetimes.
+`NEXT_SERVER_ACTIONS_ENCRYPTION_KEY` is Next's own variable and keeps encrypted action
+closures valid across a restart of a self-hosted instance. `POSIFY_CSP` and `POSIFY_HSTS` are
+read in `proxy.ts` directly, because that file must not import the env module and pull `pg`
+into a bundle that has to stay small.
+
+Validation is lazy and memoised: `next build` imports every route module, so a throw at
+module scope would turn "no database configured" into a build failure that is
+indistinguishable from "your code is broken". A missing secret now fails the request that
+needs it and leaves the build alone.
+
+## Verification
+
+```powershell
+npm run db:migrate; npm run db:seed      # once
+npm run dev                              # verify needs a running app
+npm run verify                           # 46 checks over real HTTP
+npm run verify:money                     # 15 checks, SQL only, no server needed
+```
+
+- **`verify` never starts or kills a server.** The app compares each request's Origin against
+  `POSIFY_APP_URL`, so a verifier that booted its own copy on a spare port would be refused by
+  the control under test: every request 403, a wall of green, nothing measured. It also should
+  not be a script that kills processes on someone's machine.
+- It spends sign-in attempts on purpose (five to establish identity, six more to prove a
+  lockout) against a 10-per-minute-per-address budget, so it waits out 61 seconds twice.
+  Sleeping is the honest fix; loosening the limiter "for the tests" means the number that
+  protects the shop is never the number that is verified.
+- Fixtures are permanent (`verify-*.verify.posify.invalid`, re-hashed each run) and teardown
+  leaves `pos_audit_events` alone. See `db/README.md` → *Verification fixtures*.
+- Money is asserted at the database, not at the API: `verify:money` extracts the shipped
+  statement strings out of `services/sales.ts` and runs them, so the test cannot pass against
+  a query that the application does not use.
+
+Both suites run headless. `npm run build` and `npx tsc --noEmit --incremental false` remain
+the compile gates; `tsconfig.tsbuildinfo` can replay stale diagnostics, so a clean answer
+needs the flag.
+
+## Adding an endpoint
+
+1. Contract first: `contracts/<thing>.ts`. Anything the server can derive must not be a
+   parameter — that is the whole contract.
+2. Service in `lib/server/services/`, inside `withTransaction`, writing DTOs rather than rows.
+   One business event = one transaction, audit row included.
+3. Route: `apiRoute({ body, permission, idempotent, rate }, …)`. If the rule is finer than one
+   permission, leave `permission` out and say why in a comment, as the two sales reads do.
+4. Anything a client may retry gets `idempotent: true`, and the client derives the key from
+   the intent (`charge:v1:${orderId}`), never from the attempt.
+5. Money touched? Add the reconciliation to `verify:money` and the HTTP behaviour to `verify`,
+   then run both.
+6. New grant: add it to the catalogue in a migration, map it in `db-seed.mjs`, and put the
+   name in `lib/permissions.ts` so the roles screen and the server cannot drift.

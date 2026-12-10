@@ -14,16 +14,12 @@
 
 import { rolesStore, staffStore } from "@/lib/data/collections";
 
-/** True when the permission list covers `permission`. */
-export function listAllows(permissions: string[] | undefined, permission: string): boolean {
-  if (!permissions?.length) return false;
-  return permissions.some((granted) => {
-    if (granted === "*") return true;
-    if (granted === permission) return true;
-    if (granted.endsWith(".*")) return permission.startsWith(granted.slice(0, -1));
-    return false;
-  });
-}
+// The matcher itself moved to `lib/permission-match.ts` when the server started
+// answering the same question: a wildcard rule implemented twice is a rule that
+// drifts, and the client's copy only ever hides a button. Imported and re-exported
+// here so every existing `from "@/lib/permissions"` keeps working.
+export { listAllows, PERMISSION } from "./permission-match";
+import { listAllows } from "./permission-match";
 
 /** Does the named role hold this permission? Unknown roles hold nothing. */
 export function roleAllows(roleName: string | null | undefined, permission: string): boolean {
