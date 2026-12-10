@@ -108,10 +108,14 @@ local PostgreSQL database, and `npm run verify` proves it over HTTP: password si
 lockout and rehash-on-login, stored revocable sessions, RBAC decided per request from
 `role_permissions`, Origin + `Sec-Fetch-Site` + custom-header CSRF defences, rate limits, and
 the money path — `POST /api/v1/sales` and `POST /api/v1/sales/:id/void`, one transaction each,
-behind an idempotency key the database claims with a primary key. Read `docs/backend.md`
-before adding an endpoint and `db/README.md` before touching the schema.
+behind an idempotency key the database claims with a primary key; and the counter, where
+`POST /api/v1/pos/sign-in` verifies a PIN against a named, active, right-branch terminal with the
+lockout scoped to the till rather than the account, and `/pos` reads its terminal, drawer and
+branch-filtered stock from `GET /api/v1/pos/context` and `/catalog`. 98 checks, all over HTTP.
+Read `docs/backend.md` before adding an endpoint and `db/README.md` before touching the schema.
 
-**What is not.** All but one screen still render from `createCollection()` arrays seeded from
+**What is not.** All but two screens (`/sales` and `/pos`) still render from `createCollection()`
+arrays seeded from
 `src/lib/data/mock.ts`, and `src/lib/data/store.ts` is still their documented swap point. They
 are not reading the tables the API writes. That move is gated by `cacheComponents: true` — a
 page may not resolve dynamic data outside a `Suspense` boundary, so wiring a screen to the
@@ -124,7 +128,16 @@ authorising), and the columns in `src/components/screens/sales-table.tsx` — re
 cannot cross the server → client boundary, which is why it is three files. The recipe, why each
 rule exists, and what the next screen needs first (a DAL read and a DTO, not JSX) are in
 `docs/backend.md` → *Migrating a screen off the demo collections*. Its create dialog was
-deleted rather than left writing into a collection the screen no longer reads. `src/app/api/reports/**` predates the backend and still answers from the in-memory
+deleted rather than left writing into a collection the screen no longer reads — a button that
+stores a sale nobody can retrieve is worse than no button.
+
+`/pos` is migrated too, and only that far: shift open/close, cash in/out, held orders, receipt
+printing and customer attach have **no endpoints**, so the till's demo terminals are still loaded
+— `posTerminalsStore` is read by `/pos/setup`, `pos-forms.tsx`, `pos-session.ts` and
+`relations.ts`, three of them outside the till. The list of what is missing and who is blocked on
+it is the table at the end of `docs/backend.md`. Nothing was deleted to make the diff look done.
+
+`src/app/api/reports/**` predates the backend and still answers from the in-memory
 warehouse, but it is no longer open: both routes call `authorizeReports()`
 (`src/lib/server/security/report-access.ts`), which requires a session plus any one of the three
 `reports.*` grants, and they answer failures in the standard envelope. What remains untrue about
@@ -241,8 +254,10 @@ npm run lint          # npx eslint <touched paths> is fine; the whole tree may b
 npx tsc --noEmit --incremental false -p tsconfig.json
 npm run build         # the real gate: compiles, prerenders and type-checks
 npm run db:migrate    # then npm run db:seed, once, on a fresh database
-npm run verify:money  # stock, drawer and ledger figures — no server needed
-npm run verify        # 46 checks over HTTP. Needs `npm run dev` or `npm start` already up
+npm run verify:money  # 51 checks: stock, drawer, ledger figures and the retention sweeps — no server
+npm run verify         # 98 checks over HTTP. Needs `npm run dev` or `npm start` already up
+npm run verify:screens # classifies every route under /(app)/: renders, error page, or redirected
+npm run db:maintenance -- --dry-run    # what the retention sweeps would remove today
 ```
 
 A claim about the backend should quote one of these commands and its output, not a description

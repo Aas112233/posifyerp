@@ -14,6 +14,7 @@
     "db:reset": "node scripts/db.mjs reset",
     "db:seed": "node scripts/db-seed.mjs",
     "db:password": "node scripts/db-set-password.mjs",
+    "db:maintenance": "node scripts/db-maintenance.mjs",
     "verify": "node scripts/verify-backend.mjs",
     "verify:money": "node scripts/verify-money.mjs",
     "verify:screens": "node scripts/verify-screens.mjs"

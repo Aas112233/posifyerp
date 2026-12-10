@@ -9,7 +9,7 @@ side; this file covers requests, contracts and the security decisions.
 Stated first, because `AGENTS.md` claimed for a long time that there was no backend and a
 reader needs to know which sentence to trust today.
 
-**Real and verified against the live database** (`npm run verify`, 46 checks over HTTP):
+**Real and verified against the live database** (`npm run verify`, 98 checks over HTTP):
 
 - Password sign-in for web staff, with lockout, rehash-on-login, session issue / rotation /
   revocation, sign-out (this device or every device), a password change that ends every
@@ -18,14 +18,26 @@ reader needs to know which sentence to trust today.
   checks are cosmetic; nothing depends on them.
 - The money path: `POST /api/v1/sales` and `POST /api/v1/sales/:id/void`, each one
   transaction, each behind an idempotency key that is honoured rather than merely accepted.
+- Counter PIN sign-in at a named till (`POST /api/v1/pos/sign-in`): terminal existence, active
+  flag and branch match are part of the credential check, the spray bucket is shared with web
+  sign-in while the lockout stays scoped to `pos`, and the session is a real stored session —
+  the token is never in the body.
+- The till itself: `GET /api/v1/pos/context` (terminal, open register, expected drawer, counted
+  cash) and `GET /api/v1/pos/catalog` (branch-filtered stock and units — it refuses an
+  unfiltered catalogue). `/pos` prices, stocks and records its sales through the same money
+  path as the API, with no receipt number invented in a browser.
 - Session cookie, CSRF defences, rate limiting, security headers, least-privilege DB role.
 
 **Not real yet**:
 
-- Roughly forty screens still render from the client-side collections in `src/lib/data/`.
-  They are not reading the tables this API writes. Moving them is its own refactor, gated by
-  `cacheComponents: true` — `cookies()` cannot be read in a page outside a `<Suspense>`
-  boundary, and that is a build error, not a warning. See *Why an API boundary* below.
+- Of the 82 routes under `/(app)/`, two read the database — `/sales` (the reference migration)
+  and `/pos` — and the remainder still render from the client-side collections in
+  `src/lib/data/`. They are not reading the tables this API writes. Moving them is its own
+  refactor, one domain per change, gated by `cacheComponents: true` — `cookies()` cannot be read
+  in a page outside a `<Suspense>` boundary, and that is a build error, not a warning. The
+  recipe is *Migrating a screen off the demo collections* below, and that section names the
+  till's own leftovers: shift open/close, cash in/out, held orders, receipt printing and
+  customer attach have no endpoint at all, which is why its demo terminals are still loaded.
 - Loyalty earning and redemption: `loyalty_entries` exists and nothing writes it. The earn
   rate and gross-versus-net-of-VAT are the shop's decision.
 - Gift-card tenders **work** since `0007`: a tender names its card, the balance moves behind a
@@ -42,7 +54,13 @@ reader needs to know which sentence to trust today.
   than a `data` document, so the guard is a call, not the pipeline — which also means a new
   reports route has to remember to make that call. It does not yet map an individual report to
   the specific grant its data needs; that belongs with the day the engine reads the database.
-- No scheduler: session and idempotency purges exist as functions and are never called.
+- Retention is implemented — the rules are three functions in `0008`, called by both the app and
+  `npm run db:maintenance` — but **nothing in this repository installs the schedule.** That is
+  deliberately the machine's decision: `db/README.md` → *Retention* has the `schtasks` line and
+  the log location. `activity_log` is not swept, because no retention decision has been made for
+  it and inventing one inside a cleanup script is how a policy gets written by the wrong tool.
+- Rollups (`sales_daily`, `stock_daily`, `loyalty_daily`) are declared and nothing writes them,
+  so a report over history still aggregates rows rather than reading a daily counter.
 
 ## Shape of the code
 
@@ -269,8 +287,10 @@ needs it and leaves the build alone.
 ```powershell
 npm run db:migrate; npm run db:seed      # once
 npm run dev                              # verify needs a running app
-npm run verify                           # 46 checks over real HTTP
-npm run verify:money                     # 15 checks, SQL only, no server needed
+npm run verify                           # 98 checks over real HTTP
+npm run verify:money                     # 51 checks, SQL only, no server needed
+npm run verify:screens                   # every route under /(app)/, fetched and classified
+npm run db:maintenance                   # retention sweeps; add --dry-run to measure only
 ```
 
 - **`verify` never starts or kills a server.** The app compares each request's Origin against
@@ -293,8 +313,9 @@ needs the flag.
 
 ## Migrating a screen off the demo collections
 
-`/sales` is migrated; the other ~79 screens are not. The pattern is three files, and the split
-is not ceremony — `cacheComponents: true` refuses to build when a page resolves dynamic data
+`/sales` and `/pos` are migrated; the other ~80 routes are not. The pattern is three files, and
+the split is not ceremony — `cacheComponents: true` refuses to build when a page resolves
+dynamic data
 outside a `<Suspense>` boundary:
 
 | File | Kind | Job |
@@ -320,7 +341,9 @@ Why each rule is there:
   ordering is not arithmetic on the amount.
 - **A create action is removed rather than left lying.** The old receipts screen had a dialog
   that wrote into a client-side collection; on a screen backed by `sales` the row would vanish
-  on the next load. It comes back when `/pos` posts to `POST /api/v1/sales`.
+  on the next load. Creating a sale belongs on the till, and the till now posts there — which is
+  the order this was done in on purpose: the write path existed and was verified before the
+  screen that offers to make one was allowed to advertise the button.
 - **One page, not everything.** 200 newest rows, keyset cursor and `hasMore` already in the
   DTO, so the "load earlier" affordance is wiring rather than a redesign.
 - **Proof is headless.** `npm run verify` fetches the migrated page over HTTP with a real
@@ -330,6 +353,30 @@ Why each rule is there:
 
 What the next screen needs before it can follow: a DAL read (most resources have none yet) and
 a DTO. That is the real cost of the remaining eighty — the read model, not the JSX.
+
+### Why the till still loads demo terminals
+
+`/pos` prices, stocks and records through the server now, but the domain's demo rows were **not**
+deleted, and deleting them is not a cleanup task — it would break five consumers that have nothing
+else to read. The whole authenticated API surface today is eleven routes
+(`auth`: me, sign-in, sign-out, password-change · `sales`: list/create, void · `pos`: sign-in,
+context, catalog · `reports`: two legacy ones). Still with no endpoint at all:
+
+| Missing | What it would have to do | Who is stuck on the client-side copy |
+| --- | --- | --- |
+| shift open / close | open a register with a float, close it with a counted figure, and refuse a second open register on the terminal | `lib/data/pos.ts` (`openRegister`), `pos-session.ts` |
+| cash in / out | write the `cash_movements` row the drawer view sums, with a reason and an actor | the till's own cash drawer panel |
+| held orders | park a cart per terminal and bring it back — the schema has no table for it, so this is a migration before it is an endpoint | `lib/data/pos.ts` holds, `pos-session.ts` |
+| receipt printing | a reprint that records the reprint in the audit trail, and the approval-PIN check a manager override needs | `pos-session.ts`, `pos-forms.tsx`, `/pos/setup` |
+| customer attach | resolve a walk-in to a `customers` row at the till, which is also what loyalty and `due` would hang on | the till's customer field |
+| terminal + register CRUD | list/create/rename tills, set the approval PIN | `/pos/setup` page, `pos-forms.tsx`, `relations.ts` |
+
+`posTerminalsStore` is imported by `src/app/(app)/pos/setup/page.tsx`,
+`src/components/forms/pos-forms.tsx`, `src/lib/data/pos-session.ts` and
+`src/lib/data/relations.ts`, and three of those four are screens outside `/pos` — so a row
+deleted "because the till does not need it any more" would empty the setup screen and the
+POS section of the relations browser. The honest sequence is one endpoint group at a time,
+deleting the rows in the same change that removes their last reader.
 
 ## Adding an endpoint
 

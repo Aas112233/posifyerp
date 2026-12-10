@@ -245,6 +245,20 @@ async function applyRuntimeGrants(client) {
         GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${quoteIdent(appUser)};
     ALTER DEFAULT PRIVILEGES IN SCHEMA public
         GRANT USAGE ON SEQUENCES TO ${quoteIdent(appUser)};
+
+    -- The retention sweeps (0008) are the only functions the runtime is expected to call,
+    -- so they are granted BY NAME. Two alternatives were rejected:
+    --   - GRANT EXECUTE ON ALL FUNCTIONS, and ALTER DEFAULT PRIVILEGES ... ON FUNCTIONS,
+    --     would hand every future function to the app role automatically, including one a
+    --     later migration writes to run as the owner. Rights follow the code that needs them.
+    --   - Relying on the install default (Postgres grants EXECUTE to PUBLIC) would work
+    --     while remaining invisible, and invisible privileges are how scope creep reads as
+    --     intentional later.
+    -- Adding EXECUTE here grants nothing the role did not already hold: it has DELETE on all
+    -- three tables, so it could always have written the same statement itself.
+    GRANT EXECUTE ON FUNCTION pos_purge_expired_sessions(integer) TO ${quoteIdent(appUser)};
+    GRANT EXECUTE ON FUNCTION pos_purge_expired_claims(integer) TO ${quoteIdent(appUser)};
+    GRANT EXECUTE ON FUNCTION pos_purge_login_attempts(integer, integer) TO ${quoteIdent(appUser)};
   `)
 }
 

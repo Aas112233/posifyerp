@@ -24,6 +24,7 @@ Run them through npm, so the repo's own `pg` is resolvable:
 | `npm run db:export` | Regenerates the `db/schema.sql` snapshot | owner |
 | `npm run db:seed` | Development reference data. Refuses when `NODE_ENV=production` | `posify_app` |
 | `npm run db:reset --yes` | `DROP DATABASE … WITH (FORCE)` and rebuild. Dev only | `postgres` |
+| `npm run db:maintenance` | Runs the retention sweeps (0008): revoked sessions, closed idempotency claims, old login attempts. `--dry-run` measures without deleting | `posify_app` |
 | `npm run db:rehash <000N_name.sql>` | Re-records one file's checksum. **Line-ending-only changes, nothing else** | owner |
 
 `db:setup` refuses to overwrite an existing `.env.local` unless `--force-env` is passed:
@@ -63,7 +64,15 @@ only `TEMPLATE template0 ENCODING 'UTF8'`.
 
 An injection that reaches the runtime role can corrupt rows it is allowed to touch — which is
 still bad — but it cannot install a function, read another database, or become another role.
-`applyRuntimeGrants()` is re-run by `db:setup` so a schema added by hand still gets rights.
+`applyRuntimeGrants()` runs at the end of every `db:migrate` (which `db:setup` and `db:reset`
+both call), so anything a migration adds is granted without anyone remembering to.
+
+The one exception to "granted automatically" is functions: `GRANT EXECUTE` is issued **by
+name**, for the three retention sweeps in 0008 and nothing else. A future function therefore
+gets no runtime rights until someone writes the line — including one a later migration might
+write to run as the owner. The sweeps themselves are plain (not `SECURITY DEFINER`) functions,
+so they can only ever delete what `posify_app` could delete on its own; `verify:money` asserts
+`prosecdef` is false for all three, because that is what this paragraph rests on.
 
 Verify the point of the design rather than trusting the comment:
 
@@ -84,6 +93,8 @@ psql "postgresql://posify_app:…@127.0.0.1:5432/posify" -c "create table public
 | `0006_hot_path_indexes.sql` | `sale_items(sale_id)`, `sale_items(product_id, sale_id)`, `sale_payments(sale_id)` — measured, not guessed | 0001 reached this point with a **primary key and nothing else** on the line tables, so reading one receipt's lines or tenders scanned every line the shop ever wrote — and `sale_items_sale_id_fkey ON DELETE CASCADE` had no index behind it either. Measured, not assumed: one receipt's 400 lines went from a 3,078-buffer sequential scan to 9 buffers (3.57 ms → 0.11 ms); the per-product 30-day report from 3,132 buffers over 100,000 rows to 270 (4.37 ms → 0.83 ms); one receipt's tenders from 5.30 ms to 0.10 ms. Synthetic rows were used for the measurement and deleted afterwards. |
 | `0007_gift_card_tenders.sql` | `sale_payments.gift_card_id` + FK + `CHECK ((method = 'gift_card') = (gift_card_id IS NOT NULL))` + a partial index | The API already refused a gift-card tender while the database would have accepted one: a payment row saying "gift card, 20.00" with nowhere to record **which** card. Overloading the free-text `reference` would store a money movement that cannot be joined, audited or reversed. The check is an equality, not an implication, so a card id on a cash row is impossible as well. `store_credit` still has no balance to spend and remains refused. |
 
+| `0008_maintenance_sweeps.sql` | `pos_purge_expired_sessions()`, `pos_purge_expired_claims()`, `pos_purge_login_attempts()` | The retention rule is stated **once, in the database**, because two callers must agree: the app's `purgeExpiredSessions()` / `purgeExpiredClaims()` and `npm run db:maintenance`. Copied SQL is how a cleanup job ends up deleting at different ages depending on who ran it. None is `SECURITY DEFINER`, and `pos_audit_events` is deliberately out of scope — the append-only trigger from 0001 is a boundary the sweep does not cross. |
+
 ## Money invariants the schema itself enforces
 
 These are not conventions. Each is a `CHECK`, a `GENERATED` column, a trigger, or a view the
@@ -103,6 +114,7 @@ verification suite queries.
 | A void is not a delete | `sales.status` + `voided_at` / `voided_by` / `void_reason`; the row keeps its number |
 | An audit row cannot be edited away | `pos_audit_events` refuses later `UPDATE`/`DELETE` by trigger; `activity_log` is the general trail and is editable-by-retention instead. Money paths use `auditIn()`, so the audit row commits or the money does not |
 | A member belongs to one branch | `app_sessions (staff_id, branch_id)` is a composite FK onto `staff (id, branch_id)`, so a session cannot claim a branch that person does not belong to |
+| A retention rule is not an app-side convention | `pos_purge_*()` (0008) hold the definition and both callers call it. `pos_login_attempts` refuses a window under one day by raising, because inside the lockout horizon those rows *are* the lockout |
 
 ## The development seed
 
@@ -141,6 +153,65 @@ removes the documents, revokes sessions, and deliberately leaves the audit trail
 6. Never edit an applied file. `db:rehash` exists only for a line-ending-only difference, and it
    says so rather than trusting you to.
 
+## Retention: what gets swept, and when
+
+`app_sessions`, `idempotency_keys` and `pos_login_attempts` are bookkeeping, not records.
+Nothing in a shop's normal use makes an old row useful again, and their indexes sit on the hot
+path of every sign-in and every money write. The rule for each lives in one function (0008)
+that both the application and `npm run db:maintenance` call.
+
+| Table | Removed | Kept, and why that is the correct answer |
+| --- | --- | --- |
+| `app_sessions` | revoked rows — the row's whole purpose was to say "this token is finished", which stops needing to be readable once the token stops being presented; plus anything more than seven days past its **absolute** deadline | A live session. And one whose *idle* deadline passed while its absolute deadline has not: idle expiry means "sign in again", not "this credential was ever finished", so deleting the row would erase when that person's access actually ended |
+| `idempotency_keys` | rows whose replay window has closed — past `expires_at` the claim cannot protect anything, so removing it is the control finishing rather than being relaxed | A claim still inside its window. That row is what stops a double-tapped submit button from selling a second carton |
+| `pos_login_attempts` | rows older than the retention window (90 days by default; the longest window any decision uses is 15 minutes) | Everything inside the window. **The lockout an account is serving right now is computed from these rows**, so a sweep trimmed inside its own horizon would silently unlock an account while it is under attack. The function raises if asked for a window below one day |
+| — | **nothing**, ever, from `pos_audit_events`, `gift_card_entries`, `loyalty_entries`, `stock_movements`, `journal_lines` | Those are the accounting record. Erasing it is a decision for the shop's owner, in its own migration with its own reasoning — not a side effect of a cleanup script. `pos_audit_events` also refuses `DELETE` by trigger, and this tool does not argue with it |
+
+```powershell
+npm run db:maintenance -- --dry-run      # deletes nothing: same statements, then ROLLBACK
+npm run db:maintenance                  # the nightly form
+```
+
+`--sessions=N`, `--claims=N`, `--attempts-limit=N` bound each batch (a sweep that came back
+exactly full prints a note saying rows remain, rather than reporting success as though it had
+finished); `--keep-days=N` sets the attempt window; `--json` is for piping into a log;
+`--allow-production` is required when `NODE_ENV=production`, because the command
+authenticates only to the database and cannot tell who typed it — scheduling it is fine, doing
+so by accident is not. It connects as **`posify_app`**, not the owner: an unattended nightly job
+should hold the least-privileged credential, and `verify:money` asserts the sweeps are not
+`SECURITY DEFINER`, so they cannot exceed it either.
+
+**Why this is a command rather than something inside the app.** The two purge functions existed
+before this file did and nothing ever called them — the exact failure mode of housekeeping that
+lives in the application. In middleware, the cleanup cost lands on whichever customer arrives
+after the last sweep; in a `setInterval` inside Next.js it dies on every redeploy and pretends
+to be a scheduler. A command the operating system runs nightly has an exit code and a log.
+
+### Scheduling it (Windows, this machine)
+
+Nothing in this repository registers a task on your machine — that is a decision you make once,
+in the open:
+
+```powershell
+schtasks /Create /TN "Posify DB maintenance" /SC DAILY /ST 03:30 /TR '"C:\Users\mhass\Documents\my project\Posifyerp\scripts\db-maintenance.cmd"'
+```
+
+`scripts\db-maintenance.cmd` exists because the repository path contains a space, and a spaced
+path inside Task Scheduler's *Program/command* box is how a scheduled job quietly stops running;
+the wrapper resolves its own directory (`%~dp0`), so the action stays one quoted path and the job
+survives the folder being moved. It appends to `cache\db-maintenance.log` — a job that prints to
+nowhere is a job whose failures are discovered by the disk. Check on it with:
+
+```powershell
+Get-Content cache\db-maintenance.log -Tail 12
+schtasks /Query /TN "Posify DB maintenance" /V /FO LIST | Select-String 'Last Task Result|Next Run Time'
+```
+
+03:30 is arbitrary but not meaningless: it has to be a moment the shop is closed, because a
+sweep holding locks on session rows during the lunch rush is a cleanup job that cost sales.
+Add `--allow-production` inside the wrapper's arguments if the task is created on a till that
+runs with `NODE_ENV=production`.
+
 ## Known gaps
 
 - `store_credit` remains refused and unimplementable: there is no store-credit balance in the
@@ -160,5 +231,10 @@ removes the documents, revokes sessions, and deliberately leaves the audit trail
   on a table that will hold millions of rows. Each gets its index in the change that adds its
   read. The same reasoning is recorded inside `0006` for `stock_movements.reference`, the one
   index a receipt-to-shelf trace will need.
-- `purgeExpiredSessions()` and `purgeExpiredClaims()` exist and are correct, and **nothing
-  schedules them yet.** A table that only grows is a table that eventually locks the shop out.
+- Retention is implemented (0008 + `npm run db:maintenance`) but **not scheduled by this repo**:
+  the task belongs to the machine, and the one `schtasks` line above is what installs it. The
+  first real run on this database removed 41 of 50 session rows — the backlog was two suites'
+  worth of revoked fixtures with nothing ever collecting them, which is the whole argument for
+  the job existing.
+- `activity_log` grows without a bound and is not swept. It has no `expires_at` and no retention
+  decision has been made for it, so sweeping it would mean inventing one here.

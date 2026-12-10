@@ -164,25 +164,18 @@ export async function releaseIdempotency(input: {
   )
 }
 
-/** Retention sweep. Batched for the same reason session purging is. */
+/**
+ * Retention sweep. Batched for the same reason session purging is.
+ *
+ * The deletion rule is `pos_purge_expired_claims()` (0008) rather than SQL in this file,
+ * so that the scheduled command-line job and the application cannot disagree about how
+ * long a replay window lasts. A claim older than its own `expires_at` can no longer stop
+ * anything: the window in which a duplicate POST was possible has closed.
+ */
 export async function purgeExpiredClaims(limit = 1000): Promise<number> {
-  // One bounded statement rather than a read-then-delete: the second of two
-  // concurrent sweepers matches nothing, because `USING` is on the primary key.
-  const row = await queryOne<{ n: number }>(
-    `WITH due AS (
-       SELECT staff_id, key
-         FROM idempotency_keys
-        WHERE expires_at < now()
-        ORDER BY expires_at
-        LIMIT $1
-     ), removed AS (
-       DELETE FROM idempotency_keys k
-         USING due d
-        WHERE k.staff_id = d.staff_id AND k.key = d.key
-       RETURNING 1
-     )
-     SELECT count(*)::int AS n FROM removed`,
+  const row = await queryOne<{ removed: number }>(
+    `SELECT pos_purge_expired_claims($1) AS removed`,
     [limit],
   )
-  return row?.n ?? 0
+  return row?.removed ?? 0
 }

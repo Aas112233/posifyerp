@@ -240,7 +240,7 @@ async function main() {
 
     const sellOn = (payments, key, receipt) => db.query(SELL, [
       branch,
-      JSON.stringify ? JSON.stringify([{ productId: product, quantity: '1', unitId: carton, discount: '0' }]) : '',
+      JSON.stringify([{ productId: product, quantity: '1', unitId: carton, discount: '0' }]),
       receipt,
       registerId,
       '15',
@@ -257,10 +257,10 @@ async function main() {
     ])
 
     const giftSale = await sellOn(
-      JSON.stringify ? JSON.stringify([
+      JSON.stringify([
         { method: 'gift_card', amount: '16', reference: null, giftCardId: CARD_OK },
         { method: 'cash', amount: '20', reference: null, giftCardId: null },
-      ]) : '',
+      ]),
       'money-check-gift',
       'T1-MONEY-2',
     )
@@ -312,7 +312,7 @@ async function main() {
 
     // --- the three ways a card tender is wrong -----------------------------
     const short = await sellOn(
-      JSON.stringify ? JSON.stringify([{ method: 'gift_card', amount: '500', reference: null, giftCardId: CARD_OK }]) : '',
+      JSON.stringify([{ method: 'gift_card', amount: '500', reference: null, giftCardId: CARD_OK }]),
       'money-check-short',
       'T1-MONEY-3',
     )
@@ -321,7 +321,7 @@ async function main() {
     expect('the untouched card still holds its money', Number((await db.query('SELECT balance FROM gift_cards WHERE id = $1', [CARD_OK])).rows[0].balance) === 100)
 
     const off = await sellOn(
-      JSON.stringify ? JSON.stringify([{ method: 'gift_card', amount: '10', reference: null, giftCardId: CARD_OFF }]) : '',
+      JSON.stringify([{ method: 'gift_card', amount: '10', reference: null, giftCardId: CARD_OFF }]),
       'money-check-off',
       'T1-MONEY-4',
     )
@@ -330,6 +330,132 @@ async function main() {
     // itself cannot roll back, so what is proven here is that it reports the shortfall
     // instead of silently writing a payment for a card that was never charged.
     expect('a short spend is reported, not swallowed', Number(shortRow.gift_payments) === 1 && Number(shortRow.gift_spent) === 0, 'payment row asked, no card charged')
+
+    // --- the retention sweeps (0008) --------------------------------------
+    //
+    // These delete rows, so the safety property is the one this file already exists for:
+    // everything below is inside the transaction that ROLLBACKs at the end. Nothing here can
+    // reach the developer's own signed-in session, and what the sweep removes is checked by id
+    // rather than by table count, because the table legitimately holds other suites' fixtures.
+    process.stdout.write(String.fromCharCode(10) + '  retention sweeps' + String.fromCharCode(10))
+
+    const sessions = await db.query(
+      `INSERT INTO app_sessions
+         (staff_id, branch_id, token_hash, expires_at, absolute_expires_at, revoked_at, revoked_reason)
+       VALUES
+         ($1, $2, 'verify-revoked-'  || md5(random()::text), now() + interval '30 minutes', now() + interval '10 hours', now(), 'signed_out'),
+         ($1, $2, 'verify-dead-'     || md5(random()::text), now() - interval '20 days',    now() - interval '8 days',   NULL,  NULL),
+         ($1, $2, 'verify-idle-'     || md5(random()::text), now() - interval '2 hours',    now() + interval '9 hours',  NULL,  NULL),
+         ($1, $2, 'verify-live-'     || md5(random()::text), now() + interval '20 minutes', now() + interval '10 hours', NULL,  NULL)
+       RETURNING id, token_hash`,
+      [staff, branch],
+    )
+    const sessionIds = {}
+    for (const row of sessions.rows) {
+      sessionIds[row.token_hash.split('-')[1]] = row.id
+    }
+
+    const claims = await db.query(
+      `INSERT INTO idempotency_keys (staff_id, key, route, request_hash, state, http_status, completed_at, expires_at)
+       VALUES
+         ($1, 'verify-claim-closed', 'POST /api/v1/sales', repeat('0', 64), 'succeeded', 200, now(), now() - interval '1 day'),
+         ($1, 'verify-claim-open',   'POST /api/v1/sales', repeat('1', 64), 'succeeded', 200, now(), now() + interval '1 day')
+       RETURNING key`,
+      [staff],
+    )
+    expect('the fixtures are in place', Object.keys(sessionIds).length === 4 && claims.rowCount === 2, JSON.stringify(sessionIds))
+
+    const purged = Number((await db.query('SELECT pos_purge_expired_sessions(10000) AS removed')).rows[0].removed)
+    const stillThere = async (id) =>
+      Number((await db.query('SELECT count(*)::int AS n FROM app_sessions WHERE id = $1', [id])).rows[0].n) === 1
+
+    expect('a revoked session is removed', !(await stillThere(sessionIds.revoked)))
+    expect('a session eight days past its absolute deadline is removed', !(await stillThere(sessionIds.dead)))
+    expect('a live session survives the sweep', await stillThere(sessionIds.live), 'the row the operator is using right now')
+    // This is the assertion that pins the documented rule rather than the obvious one: idle
+    // expiry means "sign in again", it does not mean "this credential was ever finished", and
+    // deleting the row would erase the record of when that person's access ended.
+    expect('an idle-expired session inside its absolute deadline is kept', await stillThere(sessionIds.idle), 'idle expiry is not deletion criteria')
+    expect('the sweep reports at least the rows this test made', purged >= 2, `${purged} removed`)
+    expect('running it twice removes nothing the first pass missed',
+      Number((await db.query('SELECT pos_purge_expired_sessions(10000) AS removed')).rows[0].removed) === 0)
+
+    const purgedClaims = Number((await db.query('SELECT pos_purge_expired_claims(10000) AS removed')).rows[0].removed)
+    const claimPresent = async (key) =>
+      (await db.query('SELECT 1 FROM idempotency_keys WHERE staff_id = $1 AND key = $2', [staff, key])).rowCount === 1
+    expect('a claim whose replay window has closed is removed', !(await claimPresent('verify-claim-closed')))
+    // The point of the expiry column: while the window is open the row is what stops a
+    // double-tapped submit button from selling a second carton.
+    expect('a claim that can still stop a duplicate is kept', await claimPresent('verify-claim-open'))
+    expect('the claim sweep counts what it deleted', purgedClaims >= 1, `${purgedClaims} removed`)
+
+    const attempts = await db.query(
+      `INSERT INTO pos_login_attempts (scope, ok, staff_id, attempted_identifier, at)
+       VALUES
+         ('web', false, $1, 'verify-old-attempt@example.invalid',  now() - interval '200 days'),
+         ('web', false, $1, 'verify-recent-attempt@example.invalid', now() - interval '1 day')
+       RETURNING id, attempted_identifier`,
+      [staff],
+    )
+    // Keyed by the identifier the row was inserted with, not by row position: `RETURNING` from
+    // a multi-row VALUES makes no promise about order, and an assertion that passes because two
+    // rows happened to come back in the order they were written is a bug waiting for a planner.
+    const byIdentifier = (wanted) => attempts.rows.find((row) => row.attempted_identifier === wanted).id
+    const oldAttemptId = byIdentifier('verify-old-attempt@example.invalid')
+    const recentAttemptId = byIdentifier('verify-recent-attempt@example.invalid')
+    const attemptPresent = async (id) =>
+      Number((await db.query('SELECT count(*)::int AS n FROM pos_login_attempts WHERE id = $1', [id])).rows[0].n) === 1
+
+    const purgedAttempts = Number((await db.query('SELECT pos_purge_login_attempts(90, 10000) AS removed')).rows[0].removed)
+    expect('an attempt outside the retention window is removed', !(await attemptPresent(oldAttemptId)))
+    // The lockout the operator is serving right now is computed from these rows. A sweep that
+    // trimmed inside its own window would silently unlock an account under attack.
+    expect('an attempt inside the window is kept — that row IS the lockout', await attemptPresent(recentAttemptId))
+    expect('the attempt sweep counts what it deleted', purgedAttempts >= 1, `${purgedAttempts} removed`)
+
+    // A guard that cannot be triggered is not a guard, and a guard that trips is a failed
+    // statement inside this transaction: the savepoint is what lets the probe report the
+    // refusal and carry on to the rest of the suite.
+    await db.query('SAVEPOINT sweep_guard')
+    let guardMessage = null
+    try {
+      await db.query('SELECT pos_purge_login_attempts(0, 10000)')
+    } catch (cause) {
+      guardMessage = cause.message ?? String(cause)
+    }
+    await db.query('ROLLBACK TO SAVEPOINT sweep_guard')
+    expect('a retention window below one day is refused outright', /below one day/.test(guardMessage ?? ''), guardMessage ?? 'no error raised')
+
+    // The app role is the one `npm run db:maintenance` connects as. If a sweep became
+    // SECURITY DEFINER it would run with the owner's rights, and the least-privilege argument
+    // in scripts/db.mjs — the role cannot escalate through the database — would be quietly
+    // false. `prosecdef` is what that argument rests on.
+    const definers = await db.query(
+      `SELECT count(*)::int AS n
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public' AND p.proname LIKE 'pos_purge%' AND p.prosecdef`,
+    )
+    expect('no sweep runs elevated — none is SECURITY DEFINER', Number(definers.rows[0].n) === 0, `${definers.rows[0].n} definer(s)`)
+
+    // The mirror of that: the sweep stops at the boundary the schema drew. A BEFORE DELETE
+    // trigger raises per row, so the probe has to name an id that exists or it would delete
+    // nothing and report the control as working.
+    const auditProbe = await db.query('SELECT min(id) AS id, count(*)::int AS n FROM pos_audit_events')
+    const auditId = auditProbe.rows[0].id
+    await db.query('SAVEPOINT audit_probe')
+    let auditMessage = null
+    try {
+      await db.query('DELETE FROM pos_audit_events WHERE id = $1', [auditId])
+    } catch (cause) {
+      auditMessage = cause.message ?? String(cause)
+    }
+    await db.query('ROLLBACK TO SAVEPOINT audit_probe')
+    expect(
+      'the audit trail cannot be swept — its trigger still refuses a DELETE',
+      auditId !== null && /append-only/.test(auditMessage ?? ''),
+      auditId === null ? 'no audit rows to test against' : (auditMessage ?? 'the DELETE was allowed'),
+    )
   } finally {
     await db.query('ROLLBACK')
     // Delta, not zero. The row counts this suite leaves behind must return to whatever they

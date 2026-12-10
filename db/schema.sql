@@ -11,7 +11,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict lLq3B3CqbP0HpaoBosv7v9ONjY4mYkGFX83wa0CKVBTUBIPj4CuGmeWLO8HPBFS
+\restrict o5bfemkDDcSTcI95Jigfmx8LxqKaaQela1vLTSuLZBK9NosJ6l9saiFnqBxB29C
 
 -- Dumped from database version 18.7
 -- Dumped by pg_dump version 18.7
@@ -272,6 +272,121 @@ BEGIN
     RAISE EXCEPTION 'pos_audit_events is append-only: % is not allowed', TG_OP;
 END;
 $$;
+
+
+--
+-- Name: pos_purge_expired_claims(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.pos_purge_expired_claims(p_limit integer DEFAULT 1000) RETURNS integer
+    LANGUAGE sql
+    AS $$
+    WITH due AS (
+        SELECT staff_id, key
+          FROM idempotency_keys
+         WHERE expires_at < now()
+         ORDER BY expires_at
+         LIMIT p_limit
+    ), removed AS (
+        DELETE FROM idempotency_keys k
+          USING due d
+         WHERE k.staff_id = d.staff_id AND k.key = d.key
+        RETURNING 1
+    )
+    SELECT count(*)::integer FROM removed;
+$$;
+
+
+--
+-- Name: FUNCTION pos_purge_expired_claims(p_limit integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.pos_purge_expired_claims(p_limit integer) IS 'Deletes at most p_limit idempotency claims whose replay window has closed, oldest first. Returns the number deleted. A claim is never removed while it can still stop a duplicate sale.';
+
+
+--
+-- Name: pos_purge_expired_sessions(integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.pos_purge_expired_sessions(p_limit integer DEFAULT 500) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    ids     uuid[];
+    removed integer;
+BEGIN
+    -- Two statements rather than `DELETE ... WHERE id IN (SELECT ...)`: the inner
+    -- SELECT locks, and a DELETE cannot carry a locking clause. `array_agg` over a
+    -- locked sub-select keeps both halves in one call while still bounded by p_limit.
+    SELECT array_agg(id) INTO ids
+      FROM (
+            SELECT id
+              FROM app_sessions
+             WHERE revoked_at IS NOT NULL
+                OR absolute_expires_at < now() - INTERVAL '7 days'
+             ORDER BY absolute_expires_at
+             LIMIT p_limit
+               FOR NO KEY UPDATE SKIP LOCKED
+           ) AS due;
+
+    IF ids IS NULL OR cardinality(ids) = 0 THEN
+        RETURN 0;
+    END IF;
+
+    DELETE FROM app_sessions WHERE id = ANY (ids);
+    GET DIAGNOSTICS removed = ROW_COUNT;
+    RETURN removed;
+END;
+$$;
+
+
+--
+-- Name: FUNCTION pos_purge_expired_sessions(p_limit integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.pos_purge_expired_sessions(p_limit integer) IS 'Deletes at most p_limit session rows that are revoked or more than seven days past their absolute expiry, skipping rows another sweep or request has locked. Returns the number deleted. The retention rule lives here and nowhere else: session.ts and scripts/db-maintenance.mjs both call this.';
+
+
+--
+-- Name: pos_purge_login_attempts(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.pos_purge_login_attempts(p_keep_days integer DEFAULT 90, p_limit integer DEFAULT 10000) RETURNS integer
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    ids     bigint[];
+    removed integer;
+BEGIN
+    IF p_keep_days < 1 THEN
+        RAISE EXCEPTION 'pos_purge_login_attempts: a retention window below one day would erase the lockout history the table exists to keep';
+    END IF;
+
+    SELECT array_agg(id) INTO ids
+      FROM (
+            SELECT id
+              FROM pos_login_attempts
+             WHERE at < now() - make_interval(days => p_keep_days)
+             ORDER BY at
+             LIMIT p_limit
+           ) AS due;
+
+    IF ids IS NULL OR cardinality(ids) = 0 THEN
+        RETURN 0;
+    END IF;
+
+    DELETE FROM pos_login_attempts WHERE id = ANY (ids);
+    GET DIAGNOSTICS removed = ROW_COUNT;
+    RETURN removed;
+END;
+$$;
+
+
+--
+-- Name: FUNCTION pos_purge_login_attempts(p_keep_days integer, p_limit integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.pos_purge_login_attempts(p_keep_days integer, p_limit integer) IS 'Deletes login attempts older than p_keep_days, in bounded batches. Refuses a window below one day: inside the lockout horizon the rows are not history, they are the lockout.';
 
 
 --
@@ -4898,5 +5013,5 @@ ALTER TABLE ONLY public.supplier_products
 -- PostgreSQL database dump complete
 --
 
-\unrestrict lLq3B3CqbP0HpaoBosv7v9ONjY4mYkGFX83wa0CKVBTUBIPj4CuGmeWLO8HPBFS
+\unrestrict o5bfemkDDcSTcI95Jigfmx8LxqKaaQela1vLTSuLZBK9NosJ6l9saiFnqBxB29C
 

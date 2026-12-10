@@ -312,25 +312,21 @@ export type RevocationReason =
   | 'expired'
   | 'stolen_token'
 
-/** Housekeeping for a table that only grows. Batched, so it never locks the lot. */
+/**
+ * Housekeeping for a table that only grows.
+ *
+ * The rule — revoked rows are garbage, an unnoticed absolute expiry has a seven-day
+ * grace, a merely idle deadline is not deletion criteria — lives in
+ * `pos_purge_expired_sessions()` (0008), which `npm run db:maintenance` calls too.
+ * Stating it here as SQL would give the retention policy two definitions and let them
+ * drift, which is the one failure a cleanup job must not have.
+ */
 export async function purgeExpiredSessions(limit = 500): Promise<number> {
-  const rows = await withTransaction(async (client) => {
-    const dead = await client.query<{ id: string }>(
-      `SELECT id FROM app_sessions
-        WHERE revoked_at IS NOT NULL OR absolute_expires_at < now() - INTERVAL '7 days'
-        ORDER BY absolute_expires_at
-        LIMIT $1
-        FOR NO KEY UPDATE SKIP LOCKED`,
-      [limit],
-    )
-    if (dead.rowCount === 0) return 0
-    const deleted = await client.query(
-      `DELETE FROM app_sessions WHERE id = ANY($1::uuid[])`,
-      [dead.rows.map((r) => r.id)],
-    )
-    return deleted.rowCount ?? 0
-  })
-  return rows
+  const row = await queryOne<{ removed: number }>(
+    `SELECT pos_purge_expired_sessions($1) AS removed`,
+    [limit],
+  )
+  return row?.removed ?? 0
 }
 
 // ---------------------------------------------------------------------------
