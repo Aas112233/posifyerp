@@ -1,15 +1,18 @@
 "use client";
 
-// Running totals for the document forms. Two kinds of discount can now apply —
-// one per line, and one on the whole document, each of which may be a money
-// amount or a percentage — so the arithmetic is no longer something to hold in
-// your head while typing. This reads the same values the form will submit,
-// through the shared maths in lib/data/documents, so what is previewed here is
-// exactly what gets stored.
+// Running totals for the document forms. Two kinds of discount can apply — one per
+// line, and one on the whole document, each of which may be a money amount or a
+// percentage — so the arithmetic is not something to hold in your head while typing.
+//
+// WHAT THIS IS NOT: it used to say "what is previewed here is exactly what gets stored",
+// because the client did store it. It no longer does. The server derives every document
+// total from its own tables — a purchase invoice is priced by `INVOICE_TOTALS` in SQL, a
+// sale by the catalogue — so this strip is a preview of the numbers being typed, and the
+// stored figure comes back in the DTO as a decimal string. Nothing here is submitted.
 
 import * as React from "react";
 import { useWatch, type Control, type FieldValues, type Path } from "react-hook-form";
-import { documentTotals, linesSummary, type DiscountMode } from "@/lib/data/documents";
+import { documentTotals, linesSummary, type DiscountMode } from "@/lib/document-math";
 import { formatCurrency } from "@/lib/utils";
 
 type Row = { quantity: number; unitCost: number; discount?: number; discountMode?: DiscountMode };

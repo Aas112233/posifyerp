@@ -6,6 +6,20 @@
 // document. The period picker exists because the question changes with the
 // window: thirty days says what the market is doing now, ninety says what the
 // season did, all of it says who was cheapest when it mattered.
+//
+// WHAT IT CANNOT DO YET, AND SAYS SO
+//   The rows used to come from a client-side query over the demo purchases. Price history is
+//   not a stored fact: it is a scan of `purchase_invoice_items` joined to the invoices and
+//   suppliers, windowed by date and bounded by product — a report, and AGENTS.md is explicit
+//   that reports do not read transactional tables inside a request path without an index to
+//   serve them (`purchase_invoice_items` has none yet).
+//
+//   TODO(backend): `GET /api/v1/purchases/product-history?productId=&since=&limit=` returning
+//   `{ at, supplierName, invoiceNo, quantity, unitCost, changePct }` newest first.
+//
+//   Until that exists this dialog opens, names the product, and states the gap. An empty
+//   "no purchases recorded" would be a lie about a shop's own buying, which is the one thing
+//   the operator came here to check.
 
 import * as React from "react";
 import {
@@ -16,8 +30,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { productsStore } from "@/lib/data/collections";
-import { purchaseHistoryFor } from "@/lib/data/purchase-history";
+import { useProductLookup } from "@/lib/api/catalog";
 import type { PurchaseHistoryRow } from "@/types";
 import { cn, formatCurrency } from "@/lib/utils";
 
@@ -59,14 +72,13 @@ export function PurchaseHistoryDialog({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  // The product is an O(1) store lookup; the history query is bounded and built
-  // once per store version inside purchase-history.
-  const product = productId ? productsStore.find(productId) : undefined;
+  // The header names the product, so one id-keyed read is worth making when the dialog opens.
+  const { find } = useProductLookup();
+  const product = productId ? find(productId) : undefined;
   const [days, setDays] = React.useState(30);
-  const rows = React.useMemo(
-    () => (open && productId ? purchaseHistoryFor(productId, days) : []),
-    [productId, days, open],
-  );
+  // Always empty until the history endpoint exists — see the TODO in the header. Kept as a
+  // typed array so the table and its summary stay written and ready to receive rows.
+  const rows: PurchaseHistoryRow[] = React.useMemo(() => [], []);
 
   const latest = rows[0];
   const lowest = rows.length > 0 ? rows.reduce((min, r) => Math.min(min, r.unitCost), rows[0].unitCost) : undefined;
@@ -156,8 +168,12 @@ export function PurchaseHistoryDialog({
               </p>
             </>
           ) : (
+            // Honest about the gap rather than empty: an operator who reads "no purchases" after
+            // buying this product last week stops trusting every other figure on this screen.
             <p className="rounded-lg border border-dashed px-4 py-10 text-center text-sm text-muted-foreground">
-              No purchases recorded in this period. Widen the window to see older prices.
+              Purchase price history is not available yet — the report that reads supplier invoices
+              line by line has no endpoint. The purchase invoices screen still shows every purchase
+              and its lines.
             </p>
           )}
         </div>

@@ -1,35 +1,31 @@
-"use client";
+import Link from "next/link";
 
-import { DataTablePage, type Column } from "@/components/shared/data-table-page";
-import { sales } from "@/lib/data/mock";
-import { formatCurrency } from "@/lib/utils";
+import { ModulePending } from "@/components/shared/module-pending";
 
-type TillRow = { id: string; name: string; sales: number; total: number };
-
-const columns: Column<TillRow>[] = [
-  { key: "name", header: "Cashier", cell: (r) => <span className="font-medium">{r.name}</span>, sortValue: (r) => r.name },
-  { key: "sales", header: "Transactions", align: "right", cell: (r) => r.sales, sortValue: (r) => r.sales },
-  { key: "total", header: "Net sales", align: "right", cell: (r) => <span className="font-medium tabular-nums">{formatCurrency(r.total)}</span>, sortValue: (r) => r.total },
-  { key: "avg", header: "Avg. sale", align: "right", cell: (r) => <span className="tabular-nums">{formatCurrency(r.total / r.sales)}</span> },
-];
-
+// This is the nav item called "Till Reports". Its aggregates are not missing — they are the sales group of
+// the reports module (`sales-summary`, by product, by category, by payment method, by cashier, by hour),
+// computed from the real `sales` / `sale_items` / `sale_returns` rows, with period pickers, grouping and
+// CSV export already built.
+//
+// So this page does not re-aggregate them. A second sales summary on the same tables would be a second
+// answer to one question, and the two would disagree the first time one of them filtered differently.
+// What is genuinely missing here is a sales-desk presentation of its own; until then, the door that works
+// is the live report.
 export default function Page() {
-  const byStaff = new Map<string, { sales: number; total: number }>();
-  for (const s of sales) {
-    const agg = byStaff.get(s.staffName) ?? { sales: 0, total: 0 };
-    agg.sales += 1;
-    agg.total += s.total;
-    byStaff.set(s.staffName, agg);
-  }
-
   return (
-    <DataTablePage
-      title="Till Reports"
-      description="Net sales and transactions per cashier."
-      searchPlaceholder="Search cashier…"
-      searchKeys={(r) => r.name}
-      columns={columns}
-      rows={[...byStaff.entries()].map(([name, agg], i) => ({ id: `s-${i}`, name, ...agg }))}
-    />
+    <div className="flex flex-col gap-3">
+      <ModulePending
+        title="Sales Reports"
+        description="Aggregates over the sales ledger."
+        stage="rebuilding"
+        needs="the numbers already exist behind /reports?group=sales — running on the real sales, sale_items and sale_returns tables, with period, branch, cashier and tender filters. What is missing here is a sales-desk presentation of them, not the data."
+      />
+      <Link
+        href="/reports?group=sales"
+        className="w-fit text-sm font-medium underline underline-offset-4 hover:text-foreground text-muted-foreground"
+      >
+        Open the live sales reports instead →
+      </Link>
+    </div>
   );
 }

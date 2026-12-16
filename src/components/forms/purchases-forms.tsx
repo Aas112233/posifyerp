@@ -1,192 +1,629 @@
-"use client";
+"use client"
 
-import { z } from "zod";
-import * as React from "react";
-import { toast } from "sonner";
-import { FormDialog } from "@/components/shared/form-dialog";
-import { TextAreaInput, TextInput, SelectInput } from "@/components/shared/form-field";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { DatePicker } from "@/components/shared/date-picker";
-import { availableAt } from "@/lib/data/inventory";
-import { receivePurchaseInvoice } from "@/lib/data/purchasing";
-import { invoiceReturnable, recordPurchaseReturn, supplierPurchases, SUPPLIER_CREDIT } from "@/lib/data/returns";
-import {
-  DISCOUNT_MODES,
-  documentSettings,
-  documentTotals,
-  dueDateFrom,
-  linesSummary,
-  nextDocumentRef,
-} from "@/lib/data/documents";
-import { DocumentTotals } from "@/components/shared/document-totals";
-import { FieldGrid, FormSection } from "@/components/shared/form-section";
-import { LineItemsField } from "@/components/shared/line-items-field";
-import { PurchaseHistoryDialog } from "@/components/purchases/purchase-history-dialog";
-import { lastPurchaseOf } from "@/lib/data/purchase-history";
-import {
-  branchesStore,
-  cashAccountsStore,
-  purchaseOrdersStore,
-  purchaseInvoicesStore,
-  productsStore,
-  supplierBillsStore,
-  supplierPaymentsStore,
-  suppliersStore,
-} from "@/lib/data/collections";
-import { defaultPaymentType, paymentTypeItems } from "@/lib/data/payment-types";
-import { InventoryError } from "@/lib/data/stock-posting";
-import { formatCurrency } from "@/lib/utils";
-import { VatField } from "@/components/shared/vat-field";
-import { defaultVatId, vatNameOf, vatRateOf } from "@/lib/data/vat";
-import type { PurchaseOrder, SupplierBill } from "@/types";
-// Read through the store so warehouses added on the Warehouses screen appear.
-const branchItems = () => branchesStore.get().map((b) => ({ value: b.id, label: b.name }));
-const supplierItems = () => suppliersStore.get().map((s) => ({ value: s.id, label: s.name }));
+// The purchasing dialogs, writing to /api/v1/purchases.
+//
+// WHAT THIS FILE REPLACED
+//   Every form here used to write into a client-side collection: an order saved into
+//   `purchaseOrdersStore`, an invoice that "received" goods by pushing a row into an array. On a
+//   screen backed by `purchase_orders` / `purchase_invoices`, that row is gone on the next load —
+//   and worse, an invoice pushed into an array never moved stock, so the shelf and the screen
+//   disagreed while both looked finished. There is no collection anywhere below this comment.
+//
+// THE SERVER DECIDES THE NUMBERS
+//   No form sends a subtotal, a tax figure, a total, a paid amount, a bill status, an order
+//   number, or a stock quantity. `CreateOrderBody`, `ReceiveInvoiceBody`, `PayBillBody` and
+//   `CreateReturnBody` have no field for them and the contracts refuse them, so a control here
+//   that pre-computed a total would be a control that teaches the operator a figure the paper
+//   will not carry. What the operator types is the line: a product, a quantity in a unit, and the
+//   cost printed on the supplier's paper.
+//
+// MONEY AND QUANTITIES ARE STRINGS ON THE WAY OUT
+//   A cost, a discount, a freight charge, a payment amount and a bill's outstanding figure are
+//   decimal strings. They are typed as text and validated against the contract's own shape, never
+//   coerced through a float: `numeric(14,2)` is exact and a `number` is not.
+//
+// ONE IDEMPOTENCY KEY PER INTENT
+//   Each write mints its key when the dialog opens and reuses it for every retry of that same
+//   save (`newIdempotencyKey`). On `POST /purchases/invoices` a second key for the same intent is
+//   a second delivery: stock booked twice and a payable the shop does not owe. A save that
+//   succeeds closes the dialog, so the next open is genuinely a new intent and mints a new key.
+//
+// WHERE THE PRODUCT PICKER COMES FROM
+//   The shared `ProductCombobox`/`ProductBrowserButton` in `src/components/shared/product-picker.tsx`
+//   — the same search every other product form uses (server-side over `/api/v1/products`, name +
+//   SKU + barcode in one query, `purpose="purchase"` filtered server-side). A `ProductSummary` row
+//   carries the name and SKU a line needs, and `useProductLookup` fetches the product's pack grid
+//   once the line is added, by id — the same hydration `line-items-field.tsx` performs. The old
+//   local picker (searching the till's catalog because "there is no products API client yet") is
+//   gone: that client exists now, and two searches for one catalogue meant two drift points.
 
-export function PurchaseOrderForm() {
-  // Terms, tax type and numbering come from Settings → Documents and the shared
-  // VAT master — no purchase form types a percentage any more.
-  const settings = documentSettings();
-  const purchaseVat = defaultVatId("purchase", settings.defaultPurchaseVatId);
+import * as React from "react"
+import { z } from "zod"
+import { Controller, type Control, type FieldValues, type Path } from "react-hook-form"
+import { Trash2Icon } from "lucide-react"
+import { toast } from "sonner"
+
+import { DatePicker } from "@/components/shared/date-picker"
+import { FormDialog } from "@/components/shared/form-dialog"
+import { TextAreaInput, TextInput, SelectInput } from "@/components/shared/form-field"
+import { FieldGrid, FormSection } from "@/components/shared/form-section"
+import {
+  ProductBrowserButton,
+  ProductCombobox,
+} from "@/components/shared/product-picker"
+import { getProduct, useProductLookup, type ProductSummary } from "@/lib/api/catalog"
+import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { newIdempotencyKey } from "@/lib/api/client"
+import {
+  cancelPurchaseOrder,
+  closePurchaseOrder,
+  createPurchaseOrder,
+  createPurchaseReturn,
+  getPurchaseInvoice,
+  listPurchaseInvoices,
+  listPurchaseOrders,
+  listSupplierBills,
+  receivePurchaseInvoice,
+  recordBillPayment,
+  updatePurchaseOrder,
+  type PurchaseInvoiceDetail,
+  type PurchaseOrderDetail,
+  type PurchaseOrderLine,
+  type PurchaseOrderLineBody,
+  type ReceiveInvoiceBody,
+  type SupplierBill,
+} from "@/lib/api/purchases"
+import { listSuppliers, type SupplierSummary } from "@/lib/api/suppliers"
+import { formatMoneyString } from "@/lib/utils"
+import { useIdempotencyKey } from "@/lib/api/use-idempotency-key"
+
+// ---------------------------------------------------------------------------
+// The shape of a line while it is being typed
+// ---------------------------------------------------------------------------
+
+/**
+ * One line as the operator is building it.
+ *
+ * `quantity` and `unitCost` are held as the text that was typed, not as numbers: the cost is a
+ * decimal string all the way to the database, and re-formatting a quantity the operator wrote
+ * ("1.5") through a float is how a document stops matching its paper. They are read as numbers
+ * only at submit, by the contract's own coercion.
+ *
+ * The line carries no unit array: the unit choices are read live from the product's detail
+ * (`useProductLookup`), so a pack added after the dialog opened still appears without a reload.
+ */
+type DraftLine = {
+  key: string
+  productId: string
+  productName: string
+  sku: string
+  /** The product's base unit NAME, for the unit picker's default label. */
+  baseUnit: string | null
+  /** Empty means the product's base unit — the server's own default. */
+  unitId: string
+  quantity: string
+  unitCost: string
+  /**
+   * True when a prefilled line's product could not be re-read. The order/invoice DTO carries the
+   * unit NAME, not its id, and the contract only takes an id — so a line that cannot resolve its
+   * unit would silently post "2" where the paper said "2 Cartons". It is blocked instead.
+   */
+  unitUnknown?: boolean
+}
+
+// ---------------------------------------------------------------------------
+// Small shared pieces
+// ---------------------------------------------------------------------------
+
+/** The operator's own day, in `YYYY-MM-DD`. Read only when a dialog opens — never while a page renders. */
+function isoToday(): string {
+  const now = new Date()
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10)
+}
+
+/**
+ * `numeric(14,2)`, as the contract describes it.
+ *
+ * Validated here as a string rather than by `Number()` so `12.505` is a refusal the operator can
+ * read instead of a silently rounded cost on a supplier's paper.
+ */
+const MONEY = /^\d{1,12}(\.\d{1,2})?$/
+
+function moneyString(value: string, field: string): string {
+  const trimmed = value.trim()
+  if (!MONEY.test(trimmed)) {
+    throw new Error(`${field} has to be an amount with at most two decimals, e.g. 12.50.`)
+  }
+  return trimmed
+}
+
+/** An untouched optional box is omitted rather than sent as an empty string. */
+function clean(value?: string | null): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed ? trimmed : undefined
+}
+
+/** A stored `numeric(14,3)` quantity shown in an input: "2.000" is "2". */
+function editableQuantity(value: string): string {
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? String(parsed) : ""
+}
+
+/**
+ * A date field that seeds itself with today on the first open.
+ *
+ * `FormDialog` builds its defaults while the page renders, and a page may not read the clock
+ * there (the prerender would bake the build's date into the markup). Dialog content only mounts
+ * when the dialog opens, in the browser, so the clock is read here — once, and only when the
+ * field is still empty, which leaves an edited row's own date alone.
+ */
+function TodayDateField<T extends FieldValues>({
+  control,
+  name,
+  label,
+  description,
+  required,
+}: {
+  control: Control<T>
+  name: Path<T>
+  label: string
+  description?: string
+  required?: boolean
+}) {
+  return (
+    <Controller
+      control={control}
+      name={name}
+      render={({ field, fieldState }) => (
+        <Field data-invalid={fieldState.invalid || undefined}>
+          <FieldLabel htmlFor={name as string}>
+            {label}
+            {required && <span className="text-destructive"> *</span>}
+          </FieldLabel>
+          <SeededDatePicker
+            id={name as string}
+            value={(field.value as string) ?? ""}
+            onChange={(value) => {
+              field.onChange(value)
+              field.onBlur()
+            }}
+            invalid={fieldState.invalid}
+          />
+          {description && !fieldState.error && <FieldDescription>{description}</FieldDescription>}
+          {fieldState.error && <FieldError>{fieldState.error.message}</FieldError>}
+        </Field>
+      )}
+    />
+  )
+}
+
+function SeededDatePicker({
+  value,
+  onChange,
+  id,
+  invalid,
+}: {
+  value: string
+  onChange: (value: string) => void
+  id: string
+  invalid: boolean
+}) {
+  // Runs on mount of the dialog content, which is the moment the dialog opens.
+  React.useEffect(() => {
+    if (!value) onChange(isoToday())
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- seed once, on open
+  }, [])
+  return <DatePicker id={id} value={value} onChange={onChange} invalid={invalid} />
+}
+
+/** The supplier list every purchasing document needs. One request on mount, one page. */
+function useSupplierOptions() {
+  const [items, setItems] = React.useState<{ value: string; label: string }[]>([])
+  const [error, setError] = React.useState<string | null>(null)
+
+  React.useEffect(() => {
+    let cancelled = false
+    listSuppliers({ active: true, limit: 100 })
+      .then((page) => {
+        if (cancelled) return
+        setItems(page.rows.map((supplier: SupplierSummary) => ({ value: supplier.id, label: supplier.name })))
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setError(cause instanceof Error ? cause.message : "The supplier list could not be read.")
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  return { items, error }
+}
+
+/**
+ * The product picker for a purchasing line — the shared search, not a private one.
+ *
+ * The combobox covers the typist (name, SKU, barcode); the browse button covers the
+ * shopper who would rather tick from the catalog table. Both deliver whole rows through
+ * one callback each — the ids-only callbacks fire alongside them and are deliberately
+ * ignored here, so a pick adds a line exactly once.
+ */
+function ProductLinePicker({ onPickRows }: { onPickRows: (products: ProductSummary[]) => void }) {
+  return (
+    <div className="grid gap-2">
+      <ProductCombobox
+        purpose="purchase"
+        value=""
+        onChange={() => {}}
+        onPickProduct={(product) => onPickRows([product])}
+      />
+      <div>
+        <ProductBrowserButton
+          purpose="purchase"
+          label="Browse catalog"
+          onAdd={() => {}}
+          onPickProducts={onPickRows}
+        />
+      </div>
+    </div>
+  )
+}
+
+/** A select that is not bound to a form field — the line grid is local state, not a schema. */
+function LineSelect({
+  value,
+  onChange,
+  items,
+  placeholder,
+  disabled,
+}: {
+  value: string
+  onChange: (value: string) => void
+  items: { value: string; label: string }[]
+  placeholder?: string
+  disabled?: boolean
+}) {
+  return (
+    <Select items={items} value={value || null} onValueChange={(next) => onChange(String(next))} disabled={disabled}>
+      <SelectTrigger className="w-full">
+        <SelectValue placeholder={placeholder ?? "Select…"} />
+      </SelectTrigger>
+      <SelectContent>
+        {items.map((item) => (
+          <SelectItem key={item.value} value={item.value}>
+            {item.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
+
+/**
+ * The line grid shared by the order and the invoice.
+ *
+ * A cost per line is supplied by the paper, so `showCost` is on for both. Nothing here adds the
+ * lines up: the total belongs to the server, and a browser-computed total beside a paper one is
+ * how two figures for one delivery end up on a screen.
+ */
+function LineGrid({
+  lines,
+  onChange,
+  showCost,
+}: {
+  lines: DraftLine[]
+  onChange: (lines: DraftLine[]) => void
+  showCost: boolean
+}) {
+  // A `ProductSummary` row answers the line's identity (name, SKU); its pack grid comes
+  // from the id-keyed detail read, the same hydration `line-items-field.tsx` performs.
+  const { find: findProduct } = useProductLookup()
+
+  function addProducts(pickedRows: ProductSummary[]) {
+    const fresh: DraftLine[] = []
+    for (const row of pickedRows) {
+      if (lines.some((line) => line.productId === row.id) || fresh.some((line) => line.productId === row.id)) {
+        toast.error(`${row.name} is already on this document. One line per product — change its quantity instead.`)
+        continue
+      }
+      fresh.push({
+        key: `${row.id}-${Date.now()}`,
+        productId: row.id,
+        productName: row.name,
+        sku: row.sku,
+        baseUnit: row.unitName,
+        unitId: "",
+        quantity: "1",
+        unitCost: "",
+      })
+    }
+    if (fresh.length > 0) onChange([...lines, ...fresh])
+  }
+
+  function update(key: string, patch: Partial<DraftLine>) {
+    onChange(lines.map((line) => (line.key === key ? { ...line, ...patch } : line)))
+  }
+
+  return (
+    <div className="grid gap-3">
+      <ProductLinePicker onPickRows={addProducts} />
+      {lines.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No lines yet. Search for a product above, or browse the catalog; each one becomes a line.
+        </p>
+      ) : (
+        <div className="grid gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)_5rem_9rem_7rem_2rem] items-center gap-2 text-xs font-medium text-muted-foreground">
+            <span>Product</span>
+            <span>Quantity</span>
+            <span>Unit</span>
+            {showCost ? <span>Unit cost</span> : <span />}
+            <span />
+          </div>
+          {lines.map((line) => (
+            <div key={line.key} className="grid grid-cols-[minmax(0,1fr)_5rem_9rem_7rem_2rem] items-start gap-2">
+              <div className="min-w-0">
+                <p className="truncate text-sm font-medium">{line.productName}</p>
+                <p className="font-mono text-xs text-muted-foreground">{line.sku}</p>
+                {line.unitUnknown && (
+                  <p className="text-xs text-destructive">
+                    This line&apos;s unit could not be re-read from the catalog. Remove the line and add the product
+                    again.
+                  </p>
+                )}
+              </div>
+              <Input
+                value={line.quantity}
+                onChange={(event) => update(line.key, { quantity: event.target.value })}
+                inputMode="decimal"
+                aria-label={`Quantity of ${line.productName}`}
+              />
+              <LineSelect
+                value={line.unitId}
+                onChange={(unitId) => update(line.key, { unitId })}
+                placeholder={line.baseUnit ?? "Base unit"}
+                items={[
+                  { value: "", label: line.baseUnit ?? "Base unit" },
+                  ...(findProduct(line.productId)?.units ?? [])
+                    .filter((unit) => unit.unitName !== line.baseUnit)
+                    .map((unit) => ({ value: unit.unitId, label: unit.unitName })),
+                ]}
+              />
+              {showCost ? (
+                <Input
+                  value={line.unitCost}
+                  onChange={(event) => update(line.key, { unitCost: event.target.value })}
+                  inputMode="decimal"
+                  placeholder="0.00"
+                  aria-label={`Unit cost of ${line.productName}`}
+                />
+              ) : (
+                <span />
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Remove ${line.productName}`}
+                onClick={() => onChange(lines.filter((candidate) => candidate.key !== line.key))}
+              >
+                <Trash2Icon />
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+      <p className="text-xs text-muted-foreground">
+        Nothing on this form is added up in the browser. The server prices the document from these lines, in
+        `numeric`, so the total on the screen is the total on the paper.
+      </p>
+    </div>
+  )
+}
+
+/** The typed lines as the contract wants them: a product, a quantity, a unit, a decimal-string cost. */
+function toLineBodies(lines: DraftLine[]): PurchaseOrderLineBody[] {
+  if (lines.length === 0) throw new Error("Add at least one line before saving.")
+  const seen = new Set<string>()
+  return lines.map((line) => {
+    if (!line.productId) throw new Error("Every line needs a product.")
+    if (line.unitUnknown) {
+      throw new Error(`${line.productName}: its unit could not be re-read. Remove the line and add it again.`)
+    }
+    if (seen.has(line.productId)) {
+      throw new Error("One line per product. Combine the quantities into a single line.")
+    }
+    seen.add(line.productId)
+    const quantity = Number(line.quantity)
+    if (!Number.isFinite(quantity) || quantity <= 0) {
+      throw new Error(`Enter a positive quantity for ${line.productName}.`)
+    }
+    if (Math.round(quantity * 1000) !== quantity * 1000) {
+      throw new Error(`${line.productName}: a quantity can have at most three decimal places.`)
+    }
+    return {
+      productId: line.productId,
+      quantity,
+      unitId: line.unitId || null,
+      // The supplier's price, as the decimal string that was typed. Every purchasing document
+      // takes a cost per line; what none of them takes is what the lines add up to.
+      unitCost: moneyString(line.unitCost, `The unit cost of ${line.productName}`),
+    }
+  })
+}
+
+/**
+ * Re-reads a stored line's product so its unit id can be sent again.
+ *
+ * The order and invoice DTOs keep the unit NAME on the line; `PurchaseOrderLineBody` only accepts
+ * an id. Sending the line without one would read "2 Cartons" as 2 base units — a 24× error on the
+ * supplier's paper — so the product is fetched by id (`GET /products/:id`) and the unit matched
+ * by name. If the read fails the line is flagged and the form refuses to save it.
+ */
+async function prefillLine(line: PurchaseOrderLine): Promise<DraftLine> {
+  const base: DraftLine = {
+    key: `${line.productId}-${Math.random().toString(36).slice(2)}`,
+    productId: line.productId,
+    productName: line.productName,
+    sku: line.sku,
+    baseUnit: line.baseUnitName,
+    unitId: "",
+    quantity: editableQuantity(line.quantity),
+    unitCost: line.unitCost,
+  }
+  try {
+    const product = await getProduct(line.productId)
+    const chosen = line.unitName ? product.units.find((unit) => unit.unitName === line.unitName) : undefined
+    return {
+      ...base,
+      baseUnit: product.unitName ?? line.baseUnitName,
+      unitId: chosen?.unitId ?? "",
+    }
+  } catch {
+    return { ...base, unitUnknown: true }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Purchase orders
+// ---------------------------------------------------------------------------
+
+const orderSchema = z.object({
+  supplierId: z.string().min(1, "Pick the supplier this order goes to."),
+  orderedOn: z.string().min(1, "An order needs the day it was placed."),
+  expectedOn: z.string().optional(),
+  notes: z.string().max(1000).optional(),
+})
+
+type OrderValues = z.infer<typeof orderSchema>
+
+const ORDER_DEFAULTS: OrderValues = { supplierId: "", orderedOn: "", expectedOn: "", notes: "" }
+
+/**
+ * A purchase order: what is wanted, from whom.
+ *
+ * Nothing moves when this saves — no stock, no payable — which is why a draft is editable and an
+ * invoice is not. After `send` the document belongs to the supplier, and the server answers a PATCH
+ * with 409 in words the operator can act on; that refusal is shown as it arrives rather than
+ * pre-empted by hiding the button, because the rule and its wording live in one place only.
+ */
+export function PurchaseOrderForm({
+  record,
+  open,
+  onOpenChange,
+  onSaved,
+  trigger = "New purchase order",
+}: {
+  record?: PurchaseOrderDetail
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  onSaved?: () => void
+  trigger?: string
+}) {
+  const suppliers = useSupplierOptions()
+  const [lines, setLines] = React.useState<DraftLine[]>([])
+  // The order whose lines are in `lines`. Reading a draft takes one catalogue lookup per line (the
+  // DTO keeps the unit name, the contract wants its id), so "still reading" is whether that id has
+  // arrived yet — not a second flag set twice in an effect.
+  const [prefilledFor, setPrefilledFor] = React.useState<string | null>(null)
+  // Minted when the dialog opens, reused for every retry of that same save.
+  const keyRef = useIdempotencyKey("purchase-order")
+
+  React.useEffect(() => {
+    if (!record) return
+    let cancelled = false
+    Promise.all(record.lines.map(prefillLine)).then((prefilled) => {
+      if (cancelled) return
+      setLines(prefilled)
+      setPrefilledFor(record.id)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [record])
+
+  const readingLines = Boolean(record) && prefilledFor !== record?.id
+
+  function handleOpenChange(next: boolean) {
+    if (next) {
+      keyRef.current = newIdempotencyKey("purchase-order")
+      // A fresh dialog is a fresh order: the previous attempt's lines are not carried across.
+      if (!record) {
+        setLines([])
+        setPrefilledFor(null)
+      }
+    }
+    onOpenChange?.(next)
+  }
+
   return (
     <FormDialog
-      trigger="New purchase order"
+      trigger={trigger}
       title="New purchase order"
-      description="Order stock from a supplier."
+      description="Order stock from a supplier. This moves nothing: the supplier's invoice is the delivery."
       submitLabel="Create order"
+      editTitle={record ? `Edit ${record.orderNo}` : undefined}
       size="document"
-      schema={z.object({
-        supplierId: z.string().min(1, "Pick a supplier"),
-        branchId: z.string().min(1, "Pick a branch"),
-        expectedAt: z.string().min(1, "Expected date required"),
-        dueAt: z.string().min(1, "Pay-by date required"),
-        discountMode: z.enum(["amount", "percent"]),
-        discount: z.coerce.number().min(0, "Cannot be negative").default(0),
-        taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100").default(0),
-        // Purchase VAT type id; taxRate is the master's echo, never typed.
-        vatId: z.string(),
-        freight: z.coerce.number().min(0, "Cannot be negative").default(0),
-        notes: z.string(),
-        // Same line shape as the manual purchase invoice: a bought line and an
-        // ordered line are the same fact, so they share one definition below.
-        lines: z.array(z.object(INVOICE_LINES)).min(1, "Add at least one line"),
-      })}
-      defaultValues={{
-        dueAt: dueDateFrom(settings.supplierTermsDays),
-        discountMode: "amount",
-        discount: 0,
-        vatId: purchaseVat,
-        taxRate: vatRateOf(purchaseVat),
-        freight: 0,
-        notes: "",
-        lines: [{ productId: "", quantity: 1, unitCost: 0, discount: 0, discountMode: "amount", unitName: "", unitCode: "", fraction: 1 }],
-      }}
-      onSubmit={(values) => {
-        const supplier = suppliersStore.get().find((s) => s.id === values.supplierId);
-        const branch = branchesStore.get().find((b) => b.id === values.branchId);
-        const items = linesSummary(values.lines);
-        const maths = documentTotals({
-          subtotal: items.gross,
-          itemDiscount: items.itemDiscount,
-          discountMode: values.discountMode,
-          discount: values.discount,
-          taxRate: values.taxRate,
-          freight: values.freight,
-          inclusive: settings.taxInclusive,
-        });
-        purchaseOrdersStore.add({
-          orderNo: nextDocumentRef("order"),
-          supplierName: supplier?.name ?? "",
-          branchName: branch?.name ?? "",
-          // Receiving posts stock to this id, so the order carries it: a name
-          // is not enough to land goods in a warehouse.
-          branchId: branch?.id,
-          at: new Date().toISOString().slice(0, 10),
-          expectedAt: values.expectedAt,
-          dueAt: values.dueAt,
-          lines: values.lines.length,
-          total: maths.total,
-          subtotal: maths.subtotal,
-          discount: maths.discount,
-          discountMode: values.discountMode,
-          lineDiscount: maths.itemDiscount,
-          taxRate: values.taxRate,
-          // The purchase VAT type behind that rate, named at issue time.
-          vatTypeId: values.vatId,
-          vatType: vatNameOf(values.vatId),
-          tax: maths.tax,
-          freight: maths.freight,
-          notes: values.notes,
-          // Lines are captured at order time: receiving turns the order into an
-          // invoice without asking again, and the order stays auditable after
-          // the fact. Each line keeps the unit it was typed in.
-          items: values.lines.map((l) => ({
-            productId: l.productId,
-            productName: productsStore.find(l.productId)?.name ?? "",
-            quantity: l.quantity,
-            unitCost: l.unitCost,
-            unitName: l.unitName,
-            unitCode: l.unitCode,
-            fraction: l.fraction,
-          })),
-          status: "draft",
-        } as Omit<PurchaseOrder, "id">);
+      open={open}
+      onOpenChange={handleOpenChange}
+      schema={orderSchema}
+      defaultValues={ORDER_DEFAULTS}
+      onSubmit={async (values) => {
+        const bodies = toLineBodies(lines)
+        if (record) {
+          await updatePurchaseOrder(record.id, {
+            supplierId: values.supplierId,
+            orderedOn: values.orderedOn || undefined,
+            // An emptied box is omitted rather than sent as null: the browser client's patch type
+            // expresses "not sent", and a draft is corrected by editing its lines anyway.
+            expectedOn: clean(values.expectedOn),
+            notes: clean(values.notes),
+            lines: bodies,
+          })
+        } else {
+          await createPurchaseOrder(
+            {
+              supplierId: values.supplierId,
+              orderedOn: values.orderedOn || undefined,
+              expectedOn: clean(values.expectedOn),
+              notes: clean(values.notes),
+              lines: bodies,
+            },
+            keyRef.current,
+          )
+        }
+        onSaved?.()
       }}
     >
-      {({ control, setValue }) => (
+      {({ control }) => (
         <>
-          <div className="grid grid-cols-2 gap-4">
-            <SelectInput control={control} name="supplierId" label="Supplier" required items={supplierItems()} />
-            <SelectInput control={control} name="branchId" label="Deliver to" required items={branchItems()} />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <TextInput control={control} name="expectedAt" label="Expected delivery" type="date" required />
-            <TextInput
-              control={control}
-              name="dueAt"
-              label="Pay by"
-              type="date"
-              required
-              description={`Set from the ${settings.supplierTermsDays}-day supplier terms.`}
-            />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <SelectInput
-              control={control}
-              name="discountMode"
-              label="Discount type"
-              items={[...DISCOUNT_MODES]}
-              description="Off the whole order. Lines can be discounted on top of this."
-            />
-            <TextInput control={control} name="discount" label="Discount value" type="number" step="0.01" />
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <VatField
-              control={control}
-              setValue={setValue}
-              scope="purchase"
-              label={`${settings.taxLabel} type`}
-              description="Input VAT on this order, from the shared list."
-            />
-            <TextInput control={control} name="freight" label="Freight" type="number" step="0.01" />
-          </div>
-          <div className="space-y-1">
-            <span className="text-sm font-medium">Lines</span>
-            <LineItemsField control={control} name="lines" purpose="purchase" unitLabel="Cost" setValue={setValue} units taxRateName="taxRate" inclusive={settings.taxInclusive} />
-          </div>
-          <DocumentTotals
-            control={control}
-            lines="lines"
-            discountMode="discountMode"
-            discount="discount"
-            taxRate="taxRate"
-            freight="freight"
-            taxLabel={settings.taxLabel}
-            inclusive={settings.taxInclusive}
-          />
+          <FormSection title="Order" hint="Who it goes to and when you want it.">
+            <FieldGrid cols={3}>
+              <SelectInput
+                control={control}
+                name="supplierId"
+                label="Supplier"
+                required
+                items={suppliers.items}
+                description="Only active suppliers can be ordered from."
+              />
+              <TodayDateField control={control} name="orderedOn" label="Ordered on" required />
+              <TextInput control={control} name="expectedOn" label="Expected" type="date" />
+            </FieldGrid>
+            {suppliers.error && <p className="text-xs text-destructive">{suppliers.error}</p>}
+          </FormSection>
+
+          <FormSection title="Lines" hint="One line per product. Nothing here is added up in the browser.">
+            {readingLines ? (
+              <p className="text-xs text-muted-foreground">Reading the order&apos;s lines from the server…</p>
+            ) : (
+              <LineGrid lines={lines} onChange={setLines} showCost />
+            )}
+          </FormSection>
+
           <TextAreaInput
             control={control}
             name="notes"
@@ -197,732 +634,643 @@ export function PurchaseOrderForm() {
         </>
       )}
     </FormDialog>
-  );
+  )
 }
 
-// Routed through dueDateFrom so the clock is only read in the browser: a bare
-// new Date() inside defaultValues is an unstable value during prerender.
-const todayISO = () => dueDateFrom(0);
+/**
+ * Cancelling and closing share one dialog because they share one rule: both need a reason, both
+ * keep the order and its number. Which one it is changes the endpoint, not the form.
+ */
+export function OrderReasonForm({
+  order,
+  mode,
+  open,
+  onOpenChange,
+  onDone,
+}: {
+  order: { id: string; orderNo: string } | null
+  mode: "cancel" | "close"
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  onDone?: () => void
+}) {
+  if (!order) return null
+  const cancelling = mode === "cancel"
 
-export const INVOICE_LINES = {
-  productId: z.string().min(1, "Pick a product"),
-  quantity: z.coerce.number().positive(),
-  unitCost: z.coerce.number().min(0),
-  discount: z.coerce.number().min(0, "Cannot be negative").default(0),
-  discountMode: z.enum(["amount", "percent"]).default("amount"),
-  // Same unit capture as the order form: the line records what it was typed in.
-  unitName: z.string().default(""),
-  unitCode: z.string().default(""),
-  fraction: z.coerce.number().min(0.001).default(1),
-} as const;
-
-/** The costing half shared by the PO form and the manual purchase invoice form. */
-export const COSTING_FIELDS = {
-  discountMode: z.enum(["amount", "percent"]),
-  discount: z.coerce.number().min(0, "Cannot be negative").default(0),
-  taxRate: z.coerce.number().min(0, "Cannot be negative").max(100, "Cannot exceed 100").default(0),
-  // Purchase VAT type id, from the shared master; taxRate is its echo.
-  vatId: z.string(),
-  freight: z.coerce.number().min(0, "Cannot be negative").default(0),
-} as const;
-
-export function PurchaseInvoiceForm() {
-  const settings = documentSettings();
-  const purchaseVat = defaultVatId("purchase", settings.defaultPurchaseVatId);
-  // The line whose price history is open. One at a time — the buyer is pricing
-  // one product, not browsing an archive.
-  const [historyProductId, setHistoryProductId] = React.useState<string | null>(null);
   return (
     <FormDialog
-      trigger="New purchase invoice"
-      title="New purchase invoice"
-      description="What a supplier is charging you — and the goods arriving. Saving posts every line into stock at the chosen warehouse."
-      submitLabel="Save invoice"
-      size="document"
+      trigger={cancelling ? "Cancel order" : "Close short"}
+      title={`${cancelling ? "Cancel" : "Close"} ${order.orderNo}`}
+      description={
+        cancelling
+          ? "The order keeps its number and gains the reason. Nothing is deleted and no stock moves."
+          : "The rest is not coming. The order stays and stops asking the reorder screen."
+      }
+      submitLabel={cancelling ? "Cancel order" : "Close order"}
+      hideTrigger
+      open={open}
+      onOpenChange={onOpenChange}
       schema={z.object({
-        supplierId: z.string().min(1, "Pick a supplier"),
-        branchId: z.string().min(1, "Pick a branch"),
-        invoiceDate: z.string().min(1, "Invoice date required"),
-        dueAt: z.string().min(1, "Pay-by date required"),
-        supplierRef: z.string(),
-        ...COSTING_FIELDS,
-        notes: z.string(),
-        // z.array needs a schema, not the bare shape object, or the element type
-        // collapses to unknown and everything downstream loses its typing.
-        lines: z.array(z.object(INVOICE_LINES)).min(1, "Add at least one line"),
+        reason: z.string().trim().min(3, "Say why, in a sentence the next person can act on.").max(300),
       })}
-      defaultValues={{
-        invoiceDate: todayISO(),
-        dueAt: dueDateFrom(settings.supplierTermsDays),
-        supplierRef: "",
-        discountMode: "amount",
-        discount: 0,
-        vatId: purchaseVat,
-        taxRate: vatRateOf(purchaseVat),
-        freight: 0,
-        notes: "",
-        lines: [{ productId: "", quantity: 1, unitCost: 0, discount: 0, discountMode: "amount", unitName: "", unitCode: "", fraction: 1 }],
-      }}
-      onSubmit={(values) => {
-        const supplier = suppliersStore.get().find((s) => s.id === values.supplierId);
-        const branch = branchesStore.get().find((b) => b.id === values.branchId);
-        const items = linesSummary(values.lines);
-        const maths = documentTotals({
-          subtotal: items.gross,
-          itemDiscount: items.itemDiscount,
-          discountMode: values.discountMode,
-          discount: values.discount,
-          taxRate: values.taxRate,
-          freight: values.freight,
-          inclusive: settings.taxInclusive,
-        });
-        try {
-          // The invoice IS the delivery in this shop: saving it posts the goods
-          // to the warehouse, writes a movement per line and only then stores
-          // the document. A rejected invoice leaves no stock and no number.
-          receivePurchaseInvoice({
-            supplierName: supplier?.name ?? "",
-            supplierId: values.supplierId,
-            branchName: branch?.name ?? "",
-            branchId: values.branchId,
-            // The items, not just their count: a return has to know what was
-            // bought to cap what can go back. O(1) id lookups — a catalog-sized
-            // scan per line is the one thing this must not be.
-            items: values.lines.map((l) => ({
-              productId: l.productId,
-              productName: productsStore.find(l.productId)?.name ?? "",
-              quantity: l.quantity,
-              unitCost: l.unitCost,
-              unitName: l.unitName,
-              unitCode: l.unitCode,
-              fraction: l.fraction,
-            })),
-            at: values.invoiceDate,
-            dueAt: values.dueAt,
-            lines: values.lines.length,
-            total: maths.total,
-            subtotal: maths.subtotal,
-            discount: maths.discount,
-            taxRate: values.taxRate,
-            // Purchase VAT type charged, named at issue time.
-            vatTypeId: values.vatId,
-            vatType: vatNameOf(values.vatId),
-            tax: maths.tax,
-            freight: maths.freight,
-            paid: 0,
-            status: "open",
-            notes: values.notes,
-          });
-        } catch (error) {
-          // Keep the dialog open on a rejected receive: the form only closes
-          // and reports "Saved" when the submit returns normally.
-          if (error instanceof InventoryError) toast.error(error.message);
-          throw error;
+      defaultValues={{ reason: "" }}
+      onSubmit={async (values) => {
+        if (cancelling) {
+          await cancelPurchaseOrder(order.id, values.reason.trim())
+        } else {
+          await closePurchaseOrder(order.id, values.reason.trim())
         }
+        onDone?.()
       }}
     >
-      {({ control, setValue }) => (
+      {({ control }) => (
+        <TextAreaInput
+          control={control}
+          name="reason"
+          label="Reason"
+          required
+          rows={3}
+          placeholder={cancelling ? "e.g. Supplier cannot supply before the season ends" : "e.g. Balance arrived short and is not coming"}
+        />
+      )}
+    </FormDialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Purchase invoices — the delivery, the payable and the audit in one save
+// ---------------------------------------------------------------------------
+
+const invoiceSchema = z.object({
+  supplierId: z.string().min(1, "Pick the supplier who billed you."),
+  poId: z.string().optional(),
+  issuedOn: z.string().min(1, "The supplier's paper carries a date."),
+  supplierRef: z.string().max(80).optional(),
+  discount: z.string().regex(MONEY, "A discount is an amount with at most two decimals, e.g. 5.00."),
+  freight: z.string().regex(MONEY, "Freight is an amount with at most two decimals, e.g. 12.50."),
+  termsDays: z.coerce.number().int("Days must be a whole number.").min(0).max(365).optional(),
+  backdateReason: z.string().max(300).optional(),
+  notes: z.string().max(1000).optional(),
+})
+
+type InvoiceValues = z.infer<typeof invoiceSchema>
+
+const INVOICE_DEFAULTS: InvoiceValues = {
+  supplierId: "",
+  poId: "",
+  issuedOn: "",
+  supplierRef: "",
+  discount: "0",
+  freight: "0",
+  backdateReason: "",
+  notes: "",
+}
+
+/**
+ * Books a delivery.
+ *
+ * There is no "receive" button anywhere in this module, and this form is why: saving IS the goods
+ * receipt. The server validates every line, converts it to base units, posts the stock, writes the
+ * payable and derives the order's received state in one transaction — or writes nothing. A screen
+ * that offered a second step would be describing a half-delivered document the service refuses to
+ * create.
+ *
+ * A date before today is a backdate: it needs `purchasing.backdate` and a reason, and the server's
+ * own 403/422 sentence is what the operator reads here. Nothing is pre-checked in the browser.
+ */
+export function PurchaseInvoiceForm({
+  onSaved,
+  trigger = "New purchase invoice",
+}: {
+  onSaved?: () => void
+  trigger?: string
+}) {
+  const suppliers = useSupplierOptions()
+  const [openOrders, setOpenOrders] = React.useState<{ value: string; label: string }[]>([])
+  const [lines, setLines] = React.useState<DraftLine[]>([])
+  const keyRef = useIdempotencyKey("purchase-invoice")
+
+  React.useEffect(() => {
+    let cancelled = false
+    listPurchaseOrders({ openOnly: true, limit: 100 })
+      .then((page) => {
+        if (cancelled) return
+        setOpenOrders(page.rows.map((order) => ({ value: order.id, label: `${order.orderNo} · ${order.supplierName}` })))
+      })
+      .catch(() => {
+        // The order link is optional; a failure to read open orders leaves the field empty and the
+        // invoice can still be entered against the supplier alone.
+        if (!cancelled) setOpenOrders([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  function handleOpenChange(next: boolean) {
+    if (next) {
+      keyRef.current = newIdempotencyKey("purchase-invoice")
+      setLines([])
+    }
+  }
+
+  return (
+    <FormDialog
+      trigger={trigger}
+      title="New purchase invoice"
+      description="What the supplier is charging you — and the goods arriving. Saving posts every line into stock and writes the payable in one transaction."
+      submitLabel="Post delivery"
+      successMessage="Delivery posted — stock and payable updated"
+      size="document"
+      onOpenChange={handleOpenChange}
+      schema={invoiceSchema}
+      defaultValues={INVOICE_DEFAULTS}
+      onSubmit={async (values) => {
+        const bodies = toLineBodies(lines)
+        const body: ReceiveInvoiceBody = {
+          supplierId: values.supplierId,
+          poId: clean(values.poId),
+          issuedOn: values.issuedOn,
+          supplierRef: clean(values.supplierRef),
+          discount: values.discount.trim(),
+          freight: values.freight.trim(),
+          termsDays: values.termsDays,
+          backdateReason: clean(values.backdateReason),
+          notes: clean(values.notes),
+          lines: bodies,
+        }
+        await receivePurchaseInvoice(body, keyRef.current)
+        onSaved?.()
+      }}
+    >
+      {({ control }) => (
         <>
           <FormSection
-            title="Invoice"
-            hint="Who billed you, where the goods land, and the two dates on their paper."
+            title="Delivery"
+            hint="Their paper, the day on it, and the order it answers if there is one."
           >
-            <FieldGrid cols={4}>
-              <SelectInput control={control} name="supplierId" label="Supplier" required items={supplierItems()} />
-              <SelectInput control={control} name="branchId" label="Deliver to" required items={branchItems()} />
-              <TextInput control={control} name="invoiceDate" label="Invoice date" type="date" required />
+            <FieldGrid cols={2}>
+              <SelectInput control={control} name="supplierId" label="Supplier" required items={suppliers.items} />
+              <TodayDateField
+                control={control}
+                name="issuedOn"
+                label="Invoice date"
+                required
+                description="A date before today needs the backdate grant and a reason below."
+              />
               <TextInput
                 control={control}
-                name="dueAt"
-                label="Pay by"
-                type="date"
-                required
-                description={`Set from the ${settings.supplierTermsDays}-day supplier terms.`}
+                name="supplierRef"
+                label="Supplier's invoice no."
+                placeholder="As printed on their paper"
+              />
+              <SelectInput
+                control={control}
+                name="poId"
+                label="Purchase order"
+                items={openOrders}
+                description="Optional. The server refuses an order raised on a different supplier."
               />
             </FieldGrid>
-            <TextInput
-              control={control}
-              name="supplierRef"
-              label="Supplier's invoice no."
-              placeholder="As printed on their paper, if any"
-              description="Quoted back at you if there is a query about this bill, so keep what they wrote."
-            />
+            {suppliers.error && <p className="text-xs text-destructive">{suppliers.error}</p>}
           </FormSection>
 
           <FormSection
             title="Lines"
-            hint="Saving posts every line into stock at the warehouse above — a wrong unit is a wrong shelf."
+            hint="These lines become stock movements and a payable. A wrong unit is a wrong shelf."
           >
-            <LineItemsField
-              control={control}
-              name="lines"
-              purpose="purchase"
-              unitLabel="Cost"
-              setValue={setValue}
-              units
-              taxRateName="taxRate"
-              inclusive={settings.taxInclusive}
-              // History beside the cost field: the buyer prices the line while
-              // looking at what every supplier charged before.
-              lastPurchaseOf={lastPurchaseOf}
-              onPurchaseHistory={(productId) => {
-                if (productId) setHistoryProductId(productId);
-              }}
-            />
+            <LineGrid lines={lines} onChange={setLines} showCost />
           </FormSection>
 
-          {/* The charges sit beside the total they produce. This form used to show
-              the arithmetic only on the saved document, so a buyer entered a
-              percentage and a freight figure with no idea what the invoice came to.
-              The preview watches the same fields the submit reads, through the same
-              maths, so what is watched is what gets stored. */}
-          <FormSection title="Charges" hint="Anything taken off or added to the lines.">
-            <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(16rem,20rem)]">
-              <FieldGrid cols={2}>
-                <SelectInput
-                  control={control}
-                  name="discountMode"
-                  label="Discount type"
-                  items={[...DISCOUNT_MODES]}
-                  description="Off the whole invoice. Lines can be discounted on top of this."
-                />
-                <TextInput control={control} name="discount" label="Discount value" type="number" step="0.01" />
-                <VatField
-                  control={control}
-                  setValue={setValue}
-                  scope="purchase"
-                  label={`${settings.taxLabel} type`}
-                  description="Input VAT on this invoice, from the shared list."
-                />
-                <TextInput control={control} name="freight" label="Freight" type="number" step="0.01" />
-              </FieldGrid>
-              <DocumentTotals
+          <FormSection title="Charges" hint="What the paper takes off or adds. The server computes the totals.">
+            <FieldGrid cols={4}>
+              <TextInput control={control} name="discount" label="Discount" placeholder="0.00" description="Off the goods, in currency." />
+              <TextInput control={control} name="freight" label="Freight" placeholder="0.00" description="Added to the total, not taxed." />
+              <TextInput control={control} name="termsDays" label="Terms (days)" type="number" step="1" description="Leave empty for the supplier's own terms." />
+              <TextInput
                 control={control}
-                lines="lines"
-                discountMode="discountMode"
-                discount="discount"
-                taxRate="taxRate"
-                freight="freight"
-                taxLabel={settings.taxLabel}
-                inclusive={settings.taxInclusive}
+                name="backdateReason"
+                label="Backdate reason"
+                placeholder="Only for a date before today"
+                description="Required when the date is earlier than today."
               />
+            </FieldGrid>
+          </FormSection>
+
+          <TextAreaInput control={control} name="notes" label="Notes" rows={2} placeholder="References, anything worth remembering." />
+        </>
+      )}
+    </FormDialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Paying a bill
+// ---------------------------------------------------------------------------
+
+const paymentSchema = z.object({
+  billId: z.string().min(1, "Pick the bill this payment settles."),
+  amount: z
+    .string()
+    .regex(MONEY, "An amount with at most two decimals, e.g. 250.00.")
+    .refine((value) => !/^0+(\.0+)?$/.test(value.trim()), "A payment has to be more than nothing."),
+  method: z.enum(["bank_transfer", "card", "mobile_money", "cash"]),
+  paidOn: z.string().min(1, "Say the day the money left."),
+  reference: z.string().max(120).optional(),
+  backdateReason: z.string().max(300).optional(),
+})
+
+type PaymentValues = z.infer<typeof paymentSchema>
+
+const PAYMENT_METHODS = [
+  { value: "bank_transfer", label: "Bank transfer" },
+  { value: "card", label: "Card" },
+  { value: "mobile_money", label: "Mobile money" },
+  { value: "cash", label: "Cash" },
+] as const
+
+/**
+ * Records money leaving the shop for a supplier.
+ *
+ * The amount is a decimal string, and the remainder is never computed here: an over-payment comes
+ * back as a 409 quoting what the bill actually still owes, and the bill's `open` / `part_paid` /
+ * `paid` state and its overdue flag arrive from the server on every read. A screen that recomputed
+ * either would be a second opinion about a debt.
+ *
+ * `cash` is accepted but moves no till drawer — a supplier payment has no register in the schema,
+ * which is where that decision lives, not here.
+ */
+export function RecordPaymentForm({
+  bill,
+  open,
+  onOpenChange,
+  onSaved,
+  trigger = "Record payment",
+}: {
+  bill?: SupplierBill
+  open?: boolean
+  onOpenChange?: (open: boolean) => void
+  onSaved?: () => void
+  trigger?: string
+}) {
+  // What the picker has read so far: `null` until an answer lands, which is what "loading" means.
+  const [readable, setReadable] = React.useState<{ rows: SupplierBill[]; error: string | null } | null>(null)
+  const keyRef = useIdempotencyKey("supplier-payment")
+
+  React.useEffect(() => {
+    if (bill) return
+    let cancelled = false
+    // Open and part-paid, asked for as two server-side filters rather than filtering a loaded page:
+    // a bill that cannot be paid need not be in the browser at all.
+    Promise.all([
+      listSupplierBills({ status: "open", limit: 100 }),
+      listSupplierBills({ status: "part_paid", limit: 100 }),
+    ])
+      .then(([openBills, partPaid]) => {
+        if (!cancelled) setReadable({ rows: [...openBills.rows, ...partPaid.rows], error: null })
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setReadable({
+          rows: [],
+          error: cause instanceof Error ? cause.message : "The open bills could not be read.",
+        })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [bill])
+
+  const bills = readable?.rows ?? []
+  const billsError = readable?.error ?? null
+  const loadingBills = !bill && !readable
+
+  const defaults: PaymentValues = {
+    billId: bill?.id ?? "",
+    amount: "",
+    method: "bank_transfer",
+    paidOn: "",
+    reference: "",
+    backdateReason: "",
+  }
+
+  const billItems = bills.map((row) => ({
+    value: row.id,
+    label: `${row.billNo} · ${row.supplierName} · ${formatMoneyString(row.outstanding)} still owing`,
+  }))
+
+  return (
+    <FormDialog
+      trigger={trigger}
+      title="Record a supplier payment"
+      description="Money leaving the shop against a bill. The server decides what the bill still owes."
+      submitLabel="Record payment"
+      successMessage="Payment recorded"
+      open={open}
+      // Driven from a bill's row action, so the form must not also draw its own trigger button.
+      hideTrigger={Boolean(bill)}
+      onOpenChange={(next) => {
+        if (next) keyRef.current = newIdempotencyKey("supplier-payment")
+        onOpenChange?.(next)
+      }}
+      schema={paymentSchema}
+      defaultValues={defaults}
+      onSubmit={async (values) => {
+        await recordBillPayment(
+          values.billId,
+          {
+            amount: values.amount.trim(),
+            method: values.method,
+            paidOn: values.paidOn || undefined,
+            reference: clean(values.reference),
+            backdateReason: clean(values.backdateReason),
+          },
+          keyRef.current,
+        )
+        onSaved?.()
+      }}
+    >
+      {({ control }) => (
+        <>
+          {bill ? (
+            <div className="grid gap-1 rounded-lg border bg-muted/40 px-3 py-2 text-xs">
+              <p className="text-sm font-medium">
+                {bill.billNo} · {bill.supplierName}
+              </p>
+              <p>
+                <span className="text-muted-foreground">Total</span> {formatMoneyString(bill.total)} ·{" "}
+                <span className="text-muted-foreground">Paid</span> {formatMoneyString(bill.paid)} ·{" "}
+                <span className="text-muted-foreground">Outstanding</span> {formatMoneyString(bill.outstanding)}
+              </p>
+              <p className={bill.overdue ? "text-destructive" : "text-muted-foreground"}>
+                {bill.status.replaceAll("_", " ")}
+                {bill.overdue ? ` · ${bill.daysOverdue} day${bill.daysOverdue === 1 ? "" : "s"} overdue` : ""}
+                {bill.dueOn ? ` · due ${bill.dueOn}` : " · no due date"}
+              </p>
             </div>
+          ) : (
+            <>
+              <SelectInput
+                control={control}
+                name="billId"
+                label="Bill"
+                required
+                items={billItems}
+                description={
+                  loadingBills
+                    ? "Reading the open bills…"
+                    : "Open and part-paid bills only — a settled bill has nothing left to pay."
+                }
+              />
+              {billsError && <p className="text-xs text-destructive">{billsError}</p>}
+            </>
+          )}
+
+          <FieldGrid cols={2}>
+            <TextInput
+              control={control}
+              name="amount"
+              label="Amount"
+              required
+              placeholder="0.00"
+              description="More than the bill owes is refused, with the remainder quoted."
+            />
+            <SelectInput control={control} name="method" label="Method" required items={[...PAYMENT_METHODS]} />
+            <TodayDateField control={control} name="paidOn" label="Paid on" required />
+            <TextInput control={control} name="reference" label="Reference" placeholder="Cheque or transfer reference" />
+          </FieldGrid>
+
+          <TextInput
+            control={control}
+            name="backdateReason"
+            label="Backdate reason"
+            placeholder="Only for a date before today"
+            description="A payment dated before today needs the backdate grant and this reason."
+          />
+        </>
+      )}
+    </FormDialog>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Purchase returns — quantity only, priced by the delivery
+// ---------------------------------------------------------------------------
+
+/** A line waiting to go back: the delivery's own unit and how much of it is coming. */
+type ReturnDraft = {
+  productId: string
+  productName: string
+  sku: string
+  unitName: string | null
+  delivered: string
+  quantity: string
+}
+
+/**
+ * Sends goods back against one delivery.
+ *
+ * There is no cost field, and its absence is the rule: the credit is priced from the invoice line
+ * the goods came off, so a return cannot invent a price the supplier never charged. The quantity is
+ * typed in the unit the delivery used — the server multiplies by that line's own fraction — so the
+ * form sends a product and a quantity, and nothing else.
+ */
+export function PurchaseReturnForm({
+  onSaved,
+  trigger = "New return",
+}: {
+  onSaved?: () => void
+  trigger?: string
+}) {
+  const [invoices, setInvoices] = React.useState<{ value: string; label: string }[]>([])
+  const [invoicesError, setInvoicesError] = React.useState<string | null>(null)
+  const [detail, setDetail] = React.useState<PurchaseInvoiceDetail | null>(null)
+  const [lines, setLines] = React.useState<ReturnDraft[]>([])
+  const [reading, setReading] = React.useState(false)
+  const keyRef = useIdempotencyKey("purchase-return")
+
+  React.useEffect(() => {
+    let cancelled = false
+    listPurchaseInvoices({ limit: 50 })
+      .then((page) => {
+        if (cancelled) return
+        setInvoices(
+          page.rows.map((invoice) => ({
+            value: invoice.id,
+            label: `${invoice.invoiceNo} · ${invoice.supplierName} · ${invoice.issuedOn}`,
+          })),
+        )
+      })
+      .catch((cause: unknown) => {
+        if (cancelled) return
+        setInvoicesError(cause instanceof Error ? cause.message : "The invoices could not be read.")
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  const loadInvoice = React.useCallback(async (invoiceId: string) => {
+    setDetail(null)
+    setLines([])
+    if (!invoiceId) return
+    setReading(true)
+    try {
+      const invoice = await getPurchaseInvoice(invoiceId)
+      setDetail(invoice)
+      setLines(
+        invoice.lines.map((line) => ({
+          productId: line.productId,
+          productName: line.productName,
+          sku: line.sku,
+          unitName: line.unitName,
+          delivered: line.quantity,
+          quantity: "",
+        })),
+      )
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "That invoice could not be read.")
+    } finally {
+      setReading(false)
+    }
+  }, [])
+
+  return (
+    <FormDialog
+      trigger={trigger}
+      title="Return goods to a supplier"
+      description="Against one delivery. The credit is priced from that delivery's own lines."
+      submitLabel="Record return"
+      successMessage="Return recorded"
+      size="document"
+      onOpenChange={(next) => {
+        if (next) {
+          keyRef.current = newIdempotencyKey("purchase-return")
+          setDetail(null)
+          setLines([])
+        }
+      }}
+      schema={z.object({
+        invoiceId: z.string().min(1, "Pick the delivery these goods came from."),
+        reason: z.string().trim().min(3, "Say what is coming back and why.").max(300),
+      })}
+      defaultValues={{ invoiceId: "", reason: "" }}
+      onSubmit={async (values) => {
+        const chosen = lines
+          .map((line) => ({ line, quantity: Number(line.quantity) }))
+          .filter((entry) => Number.isFinite(entry.quantity) && entry.quantity > 0)
+        if (chosen.length === 0) throw new Error("Set a return quantity on at least one line.")
+        await createPurchaseReturn(
+          {
+            invoiceId: values.invoiceId,
+            reason: values.reason.trim(),
+            // No unit and no cost: the server prices and converts from the delivery line.
+            lines: chosen.map((entry) => ({ productId: entry.line.productId, quantity: entry.quantity })),
+          },
+          keyRef.current,
+        )
+        onSaved?.()
+      }}
+    >
+      {({ control }) => (
+        <>
+          <FormSection title="Delivery" hint="The paper the goods arrived on.">
+            <FieldGrid cols={2}>
+              <Controller
+                control={control}
+                name="invoiceId"
+                render={({ field, fieldState }) => (
+                  <Field data-invalid={fieldState.invalid || undefined}>
+                    <FieldLabel htmlFor="return-invoice">Purchase invoice</FieldLabel>
+                    <LineSelect
+                      value={(field.value as string) ?? ""}
+                      onChange={(value) => {
+                        field.onChange(value)
+                        void loadInvoice(value)
+                      }}
+                      items={invoices}
+                      placeholder={reading ? "Reading…" : "Pick the delivery"}
+                    />
+                    {invoicesError ? (
+                      <FieldError>{invoicesError}</FieldError>
+                    ) : (
+                      <FieldDescription>
+                        Only a delivery that posted stock can be returned against.
+                      </FieldDescription>
+                    )}
+                  </Field>
+                )}
+              />
+              {detail && (
+                <div className="grid gap-1 self-end rounded-lg border bg-muted/40 px-3 py-2 text-xs">
+                  <p className="text-sm font-medium">
+                    {detail.invoiceNo} · {detail.supplierName}
+                  </p>
+                  <p className="text-muted-foreground">
+                    Delivered {detail.issuedOn} · {formatMoneyString(detail.total)}
+                    {detail.bill ? ` · ${detail.bill.status.replaceAll("_", " ")}` : ""}
+                  </p>
+                </div>
+              )}
+            </FieldGrid>
+          </FormSection>
+
+          <FormSection
+            title="Coming back"
+            hint="Quantity in the unit the goods arrived in. No price: the credit comes from the delivery."
+          >
+            {reading ? (
+              <p className="text-xs text-muted-foreground">Reading the delivery…</p>
+            ) : lines.length === 0 ? (
+              <p className="text-xs text-muted-foreground">Pick a delivery above to load what it contained.</p>
+            ) : (
+              <div className="grid gap-2">
+                <div className="grid grid-cols-[minmax(0,1fr)_6rem_7rem] items-center gap-2 text-xs font-medium text-muted-foreground">
+                  <span>Product</span>
+                  <span className="text-right">Delivered</span>
+                  <span>Returning</span>
+                </div>
+                {lines.map((line, index) => (
+                  <div key={line.productId} className="grid grid-cols-[minmax(0,1fr)_6rem_7rem] items-center gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium">{line.productName}</p>
+                      <p className="font-mono text-xs text-muted-foreground">{line.sku}</p>
+                    </div>
+                    <span className="text-right text-sm tabular-nums text-muted-foreground">
+                      {editableQuantity(line.delivered)} {line.unitName ?? ""}
+                    </span>
+                    <Input
+                      value={line.quantity}
+                      onChange={(event) =>
+                        setLines((current) =>
+                          current.map((candidate, position) =>
+                            position === index ? { ...candidate, quantity: event.target.value } : candidate,
+                          ),
+                        )
+                      }
+                      inputMode="decimal"
+                      placeholder="0"
+                      aria-label={`Quantity of ${line.productName} coming back`}
+                    />
+                  </div>
+                ))}
+                <p className="text-xs text-muted-foreground">
+                  More than the delivery brought is refused by the server, which quotes what is still returnable.
+                </p>
+              </div>
+            )}
           </FormSection>
 
           <TextAreaInput
             control={control}
-            name="notes"
-            label="Notes"
+            name="reason"
+            label="Reason"
+            required
             rows={2}
-            placeholder="References, payment arrangement, anything worth remembering."
+            placeholder="e.g. Damaged in transit, three cartons."
           />
-
-          {historyProductId && (
-            <PurchaseHistoryDialog
-              productId={historyProductId}
-              open
-              onOpenChange={(open) => !open && setHistoryProductId(null)}
-            />
-          )}
         </>
       )}
     </FormDialog>
-  );
-}
-
-export function ReceivePurchaseOrderForm() {
-  return (
-    <FormDialog
-      trigger="Receive a purchase order"
-      triggerVariant="outline"
-      title="Receive purchase order"
-      description="Turn an open purchase order into a purchase invoice by its order number. The goods enter stock at the warehouse the order was addressed to."
-      submitLabel="Receive & create invoice"
-      successMessage="Purchase order received — stock updated"
-      schema={z.object({
-        poId: z.string().min(1, "Pick a purchase order"),
-        receivedAt: z.string().min(1, "Date required"),
-      })}
-      defaultValues={{ receivedAt: todayISO() }}
-      onSubmit={(values) => {
-        const po = purchaseOrdersStore.get().find((p) => p.id === values.poId);
-        if (!po) return;
-        // An order raised before line capture has nothing to receive: say so
-        // instead of storing an invoice that quietly moves no stock.
-        if (!po.items?.length) {
-          toast.error(`${po.orderNo} carries no line detail — enter the supplier's invoice by hand instead.`);
-          throw new InventoryError("no line detail");
-        }
-        try {
-          // Receiving IS the stock movement: the invoice stores the paper and
-          // posts every line to the warehouse the order was addressed to.
-          receivePurchaseInvoice({
-            poNo: po.orderNo,
-            supplierName: po.supplierName,
-            supplierId: suppliersStore.get().find((s) => s.name === po.supplierName)?.id,
-            branchName: po.branchName,
-            // The order's own id; the name lookup only covers orders raised
-            // before it was captured.
-            branchId: po.branchId ?? branchesStore.get().find((b) => b.name === po.branchName)?.id,
-            at: values.receivedAt,
-            dueAt: po.dueAt,
-            lines: po.lines,
-            // What the order actually said, carried straight onto the invoice so
-            // a later return caps against real quantities.
-            items: po.items,
-            total: po.total,
-            subtotal: po.subtotal,
-            discount: po.discount,
-            taxRate: po.taxRate,
-            // The VAT type travels with the rate: the invoice charges what the
-            // order said, not whatever the master says today.
-            vatTypeId: po.vatTypeId,
-            vatType: po.vatType,
-            tax: po.tax,
-            freight: po.freight,
-            paid: 0,
-            status: "open",
-            notes: po.notes,
-          });
-          purchaseOrdersStore.update(po.id, { status: "received" });
-        } catch (error) {
-          if (error instanceof InventoryError) toast.error(error.message);
-          throw error;
-        }
-      }}
-    >
-      {({ control }) => (
-        <>
-          <SelectInput
-            control={control}
-            name="poId"
-            label="Purchase order"
-            required
-            items={purchaseOrdersStore
-              .get()
-              .filter((p) => p.status !== "received" && p.status !== "cancelled")
-              .map((p) => ({ value: p.id, label: `${p.orderNo} · ${p.supplierName}` }))}
-          />
-          <TextInput control={control} name="receivedAt" label="Received on" type="date" required />
-        </>
-      )}
-    </FormDialog>
-  );
-}
-
-export function SupplierBillForm() {
-  return (
-    <FormDialog
-      trigger="Record bill"
-      title="Record supplier bill"
-      description="What a supplier is charging you."
-      submitLabel="Save bill"
-      schema={z.object({
-        supplierId: z.string().min(1, "Pick a supplier"),
-        total: z.coerce.number().positive("Total required"),
-        billedOn: z.string().min(1, "Bill date required"),
-        dueOn: z.string().min(1, "Due date required"),
-      })}
-      defaultValues={{}}
-      onSubmit={(values) => {
-        const supplier = suppliersStore.get().find((s) => s.id === values.supplierId);
-        supplierBillsStore.add({
-          billNo: `BILL-2026-${String(1190 + supplierBillsStore.get().length)}`,
-          supplierName: supplier?.name ?? "",
-          at: values.billedOn,
-          dueAt: values.dueOn,
-          total: values.total,
-          paid: 0,
-          status: "open",
-        } as Omit<SupplierBill, "id">);
-      }}
-    >
-      {({ control }) => (
-        <>
-          <SelectInput control={control} name="supplierId" label="Supplier" required items={supplierItems()} />
-          <TextInput control={control} name="total" label="Total" type="number" step="0.01" required />
-          <div className="grid grid-cols-2 gap-4">
-            <TextInput control={control} name="billedOn" label="Bill date" type="date" required />
-            <TextInput control={control} name="dueOn" label="Due date" type="date" required />
-          </div>
-        </>
-      )}
-    </FormDialog>
-  );
-}
-
-export function SupplierPaymentForm() {
-  return (
-    <FormDialog
-      trigger="Record payment"
-      title="Pay a supplier bill"
-      description="Record money leaving for a supplier."
-      submitLabel="Save payment"
-      schema={z.object({
-        billId: z.string().min(1, "Pick a bill"),
-        amount: z.coerce.number().positive("Amount required"),
-        method: z.string().min(1, "Pick a method"),
-        paidAt: z.string().min(1, "Date required"),
-      })}
-      defaultValues={{ method: defaultPaymentType({ usage: "purchase" })?.value ?? "" }}
-      onSubmit={(values) => {
-        const bill = supplierBillsStore.get().find((b) => b.id === values.billId);
-        if (!bill) return;
-        const paid = bill.paid + values.amount;
-        supplierPaymentsStore.add({
-          billNo: bill.billNo,
-          supplierName: bill.supplierName,
-          amount: values.amount,
-          // The picker offers the payment type's own name, so the row matches the
-          // records a sale or receipt writes and the delete protection can find it.
-          method: values.method,
-          paidAt: values.paidAt,
-        });
-        supplierBillsStore.update(bill.id, {
-          paid,
-          status: paid >= bill.total ? "paid" : "part_paid",
-        });
-      }}
-    >
-      {({ control }) => (
-        <>
-          <SelectInput
-            control={control}
-            name="billId"
-            label="Bill"
-            required
-            items={supplierBillsStore.get().filter((b) => b.status !== "paid").map((b) => ({ value: b.id, label: `${b.billNo} · ${b.supplierName}` }))}
-          />
-          <TextInput control={control} name="amount" label="Amount" type="number" step="0.01" required />
-          <div className="grid grid-cols-2 gap-4">
-            <SelectInput
-              control={control}
-              name="method"
-              label="Method"
-              items={paymentTypeItems({ usage: "purchase" })}
-            />
-            <TextInput control={control} name="paidAt" label="Paid on" type="date" required />
-          </div>
-        </>
-      )}
-    </FormDialog>
-  );
-}
-
-// Local-state twins of the RHF-bound controls, for the return form's dynamic
-// item grid where rows cannot be pre-declared in a schema.
-function FormSelect({
-  label,
-  value,
-  onChange,
-  items,
-  placeholder,
-  description,
-  disabled,
-}: {
-  label: string;
-  value: string;
-  onChange: (v: string) => void;
-  items: { value: string; label: string }[];
-  placeholder?: string;
-  description?: string;
-  disabled?: boolean;
-}) {
-  return (
-    <Field>
-      {label && <FieldLabel>{label}</FieldLabel>}
-      <Select items={items} value={value || null} disabled={disabled} onValueChange={(v) => onChange(String(v))}>
-        <SelectTrigger className="w-full">
-          <SelectValue placeholder={placeholder ?? `Select ${label.toLowerCase()}…`} />
-        </SelectTrigger>
-        <SelectContent>
-          {items.map((i) => (
-            <SelectItem key={i.value} value={i.value}>
-              {i.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {description && <FieldDescription>{description}</FieldDescription>}
-    </Field>
-  );
-}
-
-function TextInputRaw({ label, value, onChange, type = "text" }: { label: string; value: string; onChange: (v: string) => void; type?: string }) {
-  return (
-    <Field>
-      <FieldLabel>{label}</FieldLabel>
-      {type === "date" ? (
-        <DatePicker id={label} value={value} onChange={onChange} invalid={false} />
-      ) : (
-        <Input type={type} value={value} onChange={(e) => onChange(e.target.value)} />
-      )}
-    </Field>
-  );
-}
-
-function TextAreaInputRaw({ label, value, onChange, rows = 2, placeholder }: { label: string; value: string; onChange: (v: string) => void; rows?: number; placeholder?: string }) {
-  return (
-    <Field>
-      <FieldLabel>{label}</FieldLabel>
-      <Textarea rows={rows} value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} />
-    </Field>
-  );
-}
-
-/**
- * Purchase returns, two shapes:
- * 1. Specific invoice — pick the purchase invoice; supplier, warehouse and the
- *    purchased items autofill, each capped by what that invoice still has
- *    unreturned AND what the warehouse actually holds.
- * 2. Wildcard — pick supplier + period; search the items bought from them in
- *    that window, and return quantities against that aggregate.
- * Warehouses: one warehouse for the whole return (goods must be linked to it),
- * or several, choosing a warehouse per returned item.
- */
-export function PurchaseReturnForm() {
-  const [mode, setMode] = React.useState<"invoice" | "wildcard">("invoice");
-  const [invoiceId, setInvoiceId] = React.useState("");
-  const [supplierId, setSupplierId] = React.useState("");
-  const [from, setFrom] = React.useState(dueDateFrom(-30));
-  const [to, setTo] = React.useState(dueDateFrom(0));
-  const [warehouseMode, setWarehouseMode] = React.useState<"single" | "multi">("single");
-  const [branchId, setBranchId] = React.useState("");
-  const [lineBranch, setLineBranch] = React.useState<Record<string, string>>({});
-  const [qty, setQty] = React.useState<Record<string, number>>({});
-  const [search, setSearch] = React.useState("");
-  const [creditTo, setCreditTo] = React.useState(SUPPLIER_CREDIT);
-  const [reason, setReason] = React.useState("");
-
-  // Invoice mode: the chosen invoice is the whole context.
-  const inv = mode === "invoice" && invoiceId ? invoiceReturnable(invoiceId) : null;
-
-  const wild = mode === "wildcard" && supplierId && from && to ? supplierPurchases(supplierId, from, to) : null;
-
-  // A different document, supplier or window changes what is returnable, so
-  // the picked quantities reset with it — never silently carried across.
-  function resetLines() {
-    setQty({});
-    setLineBranch({});
-  }
-
-  // The candidate rows differ by mode but render the same grid.
-  type Candidate = { productId: string; productName: string; unitCost: number; returnable: number; alreadyReturned: number; inQty: number; warehouses: string[] };
-  let candidates: Candidate[] = [];
-  if (inv && !inv.legacy) {
-    candidates = inv.lines.map((l) => ({
-      productId: l.productId,
-      productName: l.productName,
-      unitCost: l.unitCost,
-      returnable: l.returnable,
-      alreadyReturned: l.alreadyReturned,
-      inQty: l.quantity,
-      warehouses: inv.invoiceBranchId ? [inv.invoiceBranchId] : [],
-    }));
-  } else if (wild) {
-    candidates = wild.items.map((l) => ({
-      productId: l.productId,
-      productName: l.productName,
-      unitCost: l.unitCost,
-      returnable: l.returnable,
-      alreadyReturned: l.alreadyReturned,
-      inQty: l.purchased,
-      warehouses: [...l.warehouses.keys()],
-    }));
-  }
-  const term = search.trim().toLowerCase();
-  if (term) candidates = candidates.filter((c) => c.productName.toLowerCase().includes(term) || c.productId.toLowerCase().includes(term));
-  // A single warehouse only shows goods that arrived there.
-  if (warehouseMode === "single" && branchId) candidates = candidates.filter((c) => c.warehouses.length === 0 || c.warehouses.includes(branchId));
-  const chosen = candidates.filter((c) => (qty[c.productId] ?? 0) > 0);
-  const value = Math.round(chosen.reduce((s, c) => s + (qty[c.productId] ?? 0) * c.unitCost, 0) * 100) / 100;
-  const branchNameOf = (id?: string) => branchesStore.get().find((b) => b.id === id)?.name ?? "";
-  const onHandAt = (productId: string, forBranch?: string) => (forBranch ? availableAt(productId, forBranch) : 0);
-
-  function submit() {
-    if (chosen.length === 0) {
-      toast.error("Set a return quantity on at least one item.");
-      throw new InventoryError("nothing selected");
-    }
-    try {
-      recordPurchaseReturn({
-        mode,
-        invoiceId: mode === "invoice" ? invoiceId : undefined,
-        supplierId: mode === "wildcard" ? supplierId : undefined,
-        from: mode === "wildcard" ? from : undefined,
-        to: mode === "wildcard" ? to : undefined,
-        warehouseMode,
-        branchId: warehouseMode === "single" ? branchId : undefined,
-        lines: chosen.map((c) => ({
-          productId: c.productId,
-          quantity: qty[c.productId] ?? 0,
-          unitCost: c.unitCost,
-          branchId: warehouseMode === "single" ? branchId : lineBranch[c.productId],
-        })),
-        creditTo,
-        reason,
-      });
-      setQty({});
-      setLineBranch({});
-      setReason("");
-      setSearch("");
-    } catch (error) {
-      if (error instanceof InventoryError) toast.error(error.message);
-      throw error; // keep the dialog open; nothing was written
-    }
-  }
-
-  return (
-    <FormDialog
-      trigger="New return"
-      title="Return goods to supplier"
-      description="Send stock back against one purchase invoice, or wildcard a supplier and period. Goods always leave stock; the value goes to an account you choose."
-      submitLabel="Record return"
-      successMessage="Purchase return recorded"
-      size="document"
-      schema={z.object({})}
-      defaultValues={{}}
-      onSubmit={submit}
-    >
-      <div className="grid grid-cols-2 gap-4">
-        <FormSelect label="Return type" value={mode} onChange={(v) => { setMode(v as "invoice" | "wildcard"); resetLines(); }} items={[{ value: "invoice", label: "Specific invoice" }, { value: "wildcard", label: "Wildcard (supplier + period)" }]} />
-        <FormSelect
-          label="Warehouses"
-          value={warehouseMode}
-          onChange={(v) => { setWarehouseMode(v as "single" | "multi"); resetLines(); }}
-          items={[{ value: "single", label: "Single warehouse" }, { value: "multi", label: "Multiple warehouses" }]}
-          description={warehouseMode === "single" ? "Pick one warehouse for the whole return." : "Pick a warehouse on every item row."}
-        />
-      </div>
-
-      {mode === "invoice" ? (
-        <div className="grid grid-cols-2 gap-4">
-          <FormSelect
-            label="Purchase invoice"
-            value={invoiceId}
-            onChange={(v) => {
-              setInvoiceId(v);
-              resetLines();
-              // The goods physically sit where the invoice delivered them.
-              const picked = purchaseInvoicesStore.get().find((x) => x.id === v);
-              const linked = picked?.branchId ?? branchesStore.get().find((b) => b.name === picked?.branchName)?.id;
-              if (linked) setBranchId(linked);
-            }}
-            items={purchaseInvoicesStore
-              .get()
-              .filter((v) => v.items?.length)
-              .map((v) => ({ value: v.id, label: `${v.invoiceNo} · ${v.supplierName} · ${v.at}` }))}
-            placeholder="Select invoice…"
-            description="Supplier, warehouse and items fill themselves from the invoice."
-          />
-          {inv ? (
-            <div className="rounded-lg border bg-muted/40 px-3 py-2 text-xs">
-              <p><span className="text-muted-foreground">Supplier:</span> {inv.invoice.supplierName}</p>
-              <p><span className="text-muted-foreground">Received at:</span> {inv.invoice.branchName}</p>
-              <p><span className="text-muted-foreground">Value:</span> {formatCurrency(inv.invoice.total)}</p>
-            </div>
-          ) : null}
-        </div>
-      ) : (
-        <div className="grid grid-cols-3 gap-4">
-          <FormSelect label="Supplier" value={supplierId} onChange={(v) => { setSupplierId(v); resetLines(); }} items={supplierItems()} placeholder="Select supplier…" />
-          <TextInputRaw label="Purchased from" type="date" value={from} onChange={(v) => { setFrom(v); resetLines(); }} />
-          <TextInputRaw label="Purchased to" type="date" value={to} onChange={(v) => { setTo(v); resetLines(); }} />
-        </div>
-      )}
-
-      {warehouseMode === "single" ? (
-        <FormSelect
-          label="Warehouse"
-          value={branchId}
-          onChange={setBranchId}
-          items={branchItems()}
-          placeholder="Select warehouse…"
-          description={mode === "invoice" ? "Locked to the invoice's warehouse — these goods were received there." : undefined}
-          disabled={mode === "invoice" && Boolean(inv?.invoiceBranchId)}
-        />
-      ) : null}
-
-      {mode === "wildcard" ? (
-        <Input placeholder="Search items purchased from this supplier…" value={search} onChange={(e) => setSearch(e.target.value)} />
-      ) : null}
-
-      {mode === "invoice" && invoiceId && inv?.legacy ? (
-        <p className="text-xs text-muted-foreground">This invoice predates item capture — no lines to autofill. Use a wildcard return instead.</p>
-      ) : null}
-
-      {candidates.length > 0 ? (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-sm font-medium">{mode === "invoice" ? "Items on the invoice" : "Items purchased in the period"}</span>
-            {mode === "wildcard" && wild && wild.invoices.length === 0 ? (
-              <span className="text-xs text-muted-foreground">Nothing purchase-invoiced from this supplier in that window.</span>
-            ) : null}
-          </div>
-          <div className="grid grid-cols-[1fr_64px_72px_72px_72px_88px_130px] gap-2 text-xs font-medium text-muted-foreground">
-            <span>Item</span><span className="text-right">Bought</span><span className="text-right">Returned</span><span className="text-right">Returnable</span><span className="text-right">On hand</span><span className="text-right">Qty back</span><span>Warehouse</span>
-          </div>
-          {candidates.map((c) => {
-            const lineWh = warehouseMode === "multi" ? lineBranch[c.productId] : branchId;
-            return (
-              <div key={c.productId} className="grid grid-cols-[1fr_64px_72px_72px_72px_88px_130px] items-center gap-2 text-sm">
-                <span className="min-w-0 truncate">{c.productName}</span>
-                <span className="text-right tabular-nums text-muted-foreground">{c.inQty}</span>
-                <span className="text-right tabular-nums text-muted-foreground">{c.alreadyReturned || "—"}</span>
-                <span className="text-right tabular-nums">{c.returnable}</span>
-                <span className="text-right tabular-nums">{onHandAt(c.productId, lineWh)}</span>
-                <Input
-                  type="number"
-                  min={0}
-                  max={c.returnable}
-                  step="1"
-                  disabled={c.returnable === 0}
-                  value={qty[c.productId] ?? ""}
-                  onChange={(e) => {
-                    const raw = Number(e.target.value);
-                    setQty((prev) => ({ ...prev, [c.productId]: Number.isFinite(raw) && e.target.value !== "" ? Math.min(Math.max(raw, 0), c.returnable) : 0 }));
-                  }}
-                  aria-label={`Quantity of ${c.productName} to return`}
-                />
-                {warehouseMode === "multi" ? (
-                  <FormSelect
-                    label=""
-                    value={lineBranch[c.productId] ?? ""}
-                    onChange={(v) => setLineBranch((prev) => ({ ...prev, [c.productId]: v }))}
-                    items={c.warehouses.length ? c.warehouses.map((id) => ({ value: id, label: branchNameOf(id) })) : branchItems()}
-                    placeholder="Pick…"
-                  />
-                ) : (
-                  <span className="truncate text-xs text-muted-foreground">{branchNameOf(branchId) || "—"}</span>
-                )}
-              </div>
-            );
-          })}
-          <p className="text-xs text-muted-foreground">
-            {chosen.length > 0
-              ? `${chosen.length} item${chosen.length === 1 ? "" : "s"} · value ${formatCurrency(value)} · stock is subtracted from ${warehouseMode === "single" ? branchNameOf(branchId) || "the picked warehouse" : "each item's warehouse"}.`
-              : "Set quantities on the items going back."}
-          </p>
-        </div>
-      ) : (mode === "invoice" && !invoiceId) || (mode === "wildcard" && !supplierId) ? (
-        <p className="text-xs text-muted-foreground">
-          {mode === "invoice" ? "Select a purchase invoice to load its items." : "Pick the supplier and the period the goods were bought in."}
-        </p>
-      ) : null}
-
-      <div className="grid grid-cols-2 gap-4">
-        <FormSelect
-          label="Return value saved to"
-          value={creditTo}
-          onChange={setCreditTo}
-          items={[
-            { value: SUPPLIER_CREDIT, label: "Supplier credit (reduce open bills)" },
-            ...cashAccountsStore.get().map((a) => ({ value: a.id, label: `${a.account} · ${a.kind} · ${formatCurrency(a.balance)}` })),
-          ]}
-          description="Money refunds raise the chosen account; a credit writes the supplier's oldest open bills down."
-        />
-        <TextAreaInputRaw label="Reason" rows={2} value={reason} onChange={setReason} placeholder="e.g. Damaged in transit" />
-      </div>
-    </FormDialog>
-  );
+  )
 }

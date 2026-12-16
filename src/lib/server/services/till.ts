@@ -169,7 +169,6 @@ export type TillProduct = {
   name: string
   barcode: string | null
   price: string
-  cost: string
   categoryId: string | null
   baseUnit: string | null
   /** This branch's figure only. A till that shows the chain's average stock sells stock that
@@ -179,7 +178,7 @@ export type TillProduct = {
 }
 
 const CATALOG_STATEMENT = `
-  SELECT p.id, p.sku, p.name, p.barcode, p.price::text, p.cost::text, p.category_id,
+  SELECT p.id, p.sku, p.name, p.barcode, p.price::text, p.category_id,
          bu.name AS base_unit,
          COALESCE(sl.on_hand, 0)::text AS on_hand,
          COALESCE((
@@ -210,7 +209,6 @@ type CatalogRow = {
   name: string
   barcode: string | null
   price: string
-  cost: string
   category_id: string | null
   base_unit: string | null
   on_hand: string
@@ -247,7 +245,6 @@ export async function tillCatalog(
       name: row.name,
       barcode: row.barcode,
       price: row.price,
-      cost: row.cost,
       categoryId: row.category_id,
       baseUnit: row.base_unit,
       onHand: row.on_hand,

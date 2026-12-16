@@ -652,7 +652,12 @@ async function run({ db, accounts, env }) {
   check('and the refusal names roles to ask', Array.isArray(asCashierCatalog.body?.error?.details?.rolesThatCan) && asCashierCatalog.body.error.details.rolesThatCan.length > 0, JSON.stringify(asCashierCatalog.body?.error?.details ?? null))
 
   const runAsManager = await call(`/api/reports/${oneReport}`, { cookie })
-  expectStatus('and the granted role may run one', runAsManager.response, 200, runAsManager.body)
+  // 501, not 200 — and that is the honest expectation, not a loosened one. The report engine
+  // was deleted with the demo warehouse it guessed from; the route refuses until it reads the
+  // rollup tables. What this check still proves is the *shape* of the refusal: authorised, and
+  // told the truth with the standard envelope, rather than handed invented figures.
+  expectStatus('a granted role reaches the engine and gets the honest refusal', runAsManager.response, 501, runAsManager.body)
+  check('the refusal is coded NOT_MIGRATED', runAsManager.body?.error?.code === 'NOT_MIGRATED', JSON.stringify(runAsManager.body?.error?.code))
   check('the answer is private and never cached', runAsManager.response.headers.get('cache-control')?.includes('no-store') === true, String(runAsManager.response.headers.get('cache-control')))
 
   section('lockout')
@@ -768,6 +773,25 @@ async function run({ db, accounts, env }) {
   check('the PIN lockout is scoped to the counter, not the account', (byScope.pos ?? 0) >= 5 && (byScope.web ?? 0) === 0, JSON.stringify(byScope))
 
   section('the counter: shift, drawer, carts and reprints')
+
+  // The till catalogue, checked from a counter session before anything sells against it.
+  // This route used to demand `products.view` — a grant the Cashier role does not hold, which
+  // meant the screen could not list what it is standing there to sell, and the read leaked
+  // `cost` to anyone allowed to open a drawer. Both are regressions the next edit could re-add,
+  // so they are nailed down here rather than in a comment.
+  const tillCatalog = await call('/api/v1/pos/catalog?q=VERIFY&includeOutOfStock=true', { cookie: counterCookie })
+  expectStatus('a counter session can read the till catalogue', tillCatalog.response, 200, tillCatalog.body)
+  check(
+    'its rows carry price and branch stock as strings, and no cost anywhere',
+    typeof tillCatalog.body?.data?.[0]?.price === 'string' &&
+      typeof tillCatalog.body?.data?.[0]?.onHand === 'string' &&
+      !JSON.stringify(tillCatalog.body ?? {}).includes('cost'),
+    JSON.stringify(tillCatalog.body?.data?.[0] ?? null)?.slice(0, 160),
+  )
+  const catalogAnonymous = await call('/api/v1/pos/catalog?q=VERIFY')
+  expectStatus('the till catalogue is not open to strangers', catalogAnonymous.response, 401, catalogAnonymous.body)
+  const catalogUnfiltered = await call('/api/v1/pos/catalog', { cookie: counterCookie })
+  expectStatus('and a filter-less read is refused, not served whole', catalogUnfiltered.response, 422, catalogUnfiltered.body)
 
   // `env` carries the terminal, product, unit and register the money tests need; the branch is
   // returned by prepareAccounts alongside it, not inside it. An earlier version of this section
@@ -1122,6 +1146,56 @@ async function run({ db, accounts, env }) {
   expectStatus('a sale exists to be returned against', returnSale.response, 201, returnSale.body)
   const returnSaleId = returnSale.body?.data?.id ?? null
 
+  // A receipt reads back in full, and attribution can be corrected — but the money on a
+  // posted receipt cannot be rewritten through the edit endpoint.
+  const receiptDetail = await call(`/api/v1/sales/${returnSaleId}`, { cookie: counterCookie })
+  expectStatus('a receipt reads back in full for the cashier who rang it', receiptDetail.response, 200, receiptDetail.body)
+  check(
+    'the detail carries the stored lines, tenders and total',
+    receiptDetail.body?.data?.lines?.length === 1 &&
+      receiptDetail.body?.data?.payments?.length === 1 &&
+      receiptDetail.body?.data?.total === '72.00',
+    JSON.stringify({ lines: receiptDetail.body?.data?.lines?.length, payments: receiptDetail.body?.data?.payments?.length, total: receiptDetail.body?.data?.total }),
+  )
+  const detailCustomer = (await db.query('SELECT id FROM customers ORDER BY created_at LIMIT 1')).rows[0]
+  if (detailCustomer) {
+    const retagged = await call(`/api/v1/sales/${returnSaleId}`, {
+      method: 'PATCH',
+      body: { customerId: detailCustomer.id },
+      cookie: counterCookie,
+    })
+    expectStatus('the customer on a posted receipt can be corrected', retagged.response, 200, retagged.body)
+    check('and the answer carries the new customer', retagged.body?.data?.customerId === detailCustomer.id, String(retagged.body?.data?.customerId))
+  } else {
+    check('a customer exists to re-tag a sale with', false, 'no customers in the dev database')
+  }
+  const moneyPatch = await call(`/api/v1/sales/${returnSaleId}`, {
+    method: 'PATCH',
+    body: { total: '1.00' },
+    cookie: counterCookie,
+  })
+  expectStatus('a PATCH cannot rewrite the money on a posted receipt', moneyPatch.response, 422, moneyPatch.body)
+  const futurePatch = await call(`/api/v1/sales/${returnSaleId}`, {
+    method: 'PATCH',
+    body: { saleOn: '2999-01-01', backdateReason: 'not a real day yet' },
+    cookie: counterCookie,
+  })
+  expectStatus('a sale cannot be re-dated into the future', futurePatch.response, 422, futurePatch.body)
+  const managerPatch = await call(`/api/v1/sales/${returnSaleId}`, {
+    method: 'PATCH',
+    body: { customerId: detailCustomer?.id ?? null },
+    cookie,
+  })
+  expectStatus('a role without sales.create cannot edit a receipt', managerPatch.response, 403, managerPatch.body)
+  const voidedPatch = await call(`/api/v1/sales/${receiptId}`, {
+    method: 'PATCH',
+    body: { customerId: detailCustomer?.id ?? null },
+    cookie: ownerCookie,
+  })
+  expectStatus('a voided receipt is closed to edits', voidedPatch.response, 409, voidedPatch.body)
+  const noSalesDetail = await call(`/api/v1/sales/${returnSaleId}`, { cookie: cookieValue(noSalesSignIn.cookie) })
+  expectStatus('a role with no sales grant cannot read a receipt', noSalesDetail.response, 403, noSalesDetail.body)
+
   const shelfNow = async () =>
     Number((await db.query(`SELECT on_hand FROM stock_levels sl JOIN products p ON p.id = sl.product_id WHERE p.sku = 'SEED-0001'`)).rows[0]?.on_hand)
   const drawerExpected = async () =>
@@ -1173,6 +1247,20 @@ async function run({ db, accounts, env }) {
     `${halfBack.body?.data?.returnedOn} vs ${verifyToday}`,
   )
 
+  // The return is also a fact about the RECEIPT. `part_returned` / `returned` are enum values the
+  // receipts list filters on; if nothing ever wrote them, the filter is a lie and an audit sample
+  // of "completed" sales would include fully refunded paper. The exact-receipt read is the same
+  // lookup the returns picker makes from the number on the paper.
+  const receiptNo = returnSale.body?.data?.receiptNo ?? ''
+  const partRead = await call(`/api/v1/sales?receipt=${encodeURIComponent(receiptNo)}`, { cookie: counterCookie })
+  check(
+    'a half-returned receipt finds by its exact number and reads part_returned',
+    partRead.status === 200 &&
+      partRead.body?.data?.length === 1 &&
+      partRead.body?.data?.[0]?.status === 'part_returned',
+    JSON.stringify(partRead.body?.data?.[0]?.status ?? partRead.body?.error ?? null),
+  )
+
   const greedy = await call(`/api/v1/sales/${returnSaleId}/returns`, {
     method: 'POST',
     body: { lines: [{ saleItemId: lineId, quantity: 5 }], reason: 'Trying to take back more than was sold', restocked: true },
@@ -1197,6 +1285,12 @@ async function run({ db, accounts, env }) {
   expectStatus('a damaged item can be refunded without going back on the shelf', damaged.response, 201, damaged.body)
   check('the stock stayed where the last return left it', Number(await shelfNow()) === stockBefore + 24, String(await shelfNow()))
   check('the drawer paid for it anyway', Number(await drawerExpected()) === cashBefore - 72, String(await drawerExpected()))
+  const fullRead = await call(`/api/v1/sales?receipt=${encodeURIComponent(receiptNo)}`, { cookie: counterCookie })
+  check(
+    'and once every line is back, the receipt reads returned',
+    fullRead.body?.data?.[0]?.status === 'returned',
+    JSON.stringify(fullRead.body?.data?.[0]?.status ?? null),
+  )
 
   const twiceMore = await call(`/api/v1/sales/${returnSaleId}/returns`, {
     method: 'POST',
@@ -1362,6 +1456,238 @@ async function run({ db, accounts, env }) {
   await db.query('DELETE FROM sale_items WHERE sale_id = $1', [returnSaleId])
   await db.query('DELETE FROM sale_payments WHERE sale_id = $1', [returnSaleId])
   await db.query('DELETE FROM sales WHERE id = $1', [returnSaleId])
+
+  section('quotations: promise, sell, close')
+
+  // Quotations ride the same discipline as the counter: the server prices, the client cannot
+  // say a number, and conversion is one event — quote, receipt and the link commit together.
+  // The sale written here is reversed by a REAL void afterwards rather than a SQL delete:
+  // documents are not un-made, and the drawer must come back by the same door the money left.
+  const quoteCarton = (await db.query(
+    `SELECT price::text AS price FROM products WHERE id = $1`,
+    [env.product],
+  )).rows[0]
+  const madeQuote = await call('/api/v1/quotations', {
+    method: 'POST',
+    body: { lines: [{ productId: env.product, unitId: env.carton, quantity: '1', discount: '0' }], note: 'verify suite' },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-' + stamp,
+  })
+  expectStatus('a quote is issued', madeQuote.response, 201, madeQuote.body)
+  const quote = madeQuote.body?.data
+  check(
+    'the server priced it in strings and numbered it QT-',
+    String(quote?.quoteNo ?? '').startsWith('QT-') &&
+      typeof quote?.lines?.[0]?.unitPrice === 'string' &&
+      Number(quote?.lines?.[0]?.unitPrice) === Number(quoteCarton.price) * 24,
+    JSON.stringify({ no: quote?.quoteNo, unit: quote?.lines?.[0]?.unitPrice, total: quote?.total }),
+  )
+  const quoteFound = await call(`/api/v1/quotations?quote=${encodeURIComponent(quote?.quoteNo ?? '')}`, { cookie: counterCookie })
+  check('the exact number finds it on paper', quoteFound.body?.data?.length === 1 && quoteFound.body?.data?.[0]?.id === quote?.id, JSON.stringify(quoteFound.body?.data?.length))
+  const quoteReplay = await call('/api/v1/quotations', {
+    method: 'POST',
+    body: { lines: [{ productId: env.product, unitId: env.carton, quantity: '1', discount: '0' }], note: 'verify suite' },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-' + stamp,
+  })
+  check('the same create key replays the same quote', quoteReplay.body?.data?.id === quote?.id, String(quoteReplay.body?.data?.quoteNo))
+
+  const badQuote = await call('/api/v1/quotations', {
+    method: 'POST',
+    body: { lines: [{ productId: '00000000-0000-0000-0000-000000000000', quantity: '1' }] },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-bad-' + stamp,
+  })
+  expectStatus('a product that cannot be quoted is refused in words', badQuote.response, 422, badQuote.body)
+  const expiredQuote = await call('/api/v1/quotations', {
+    method: 'POST',
+    body: { validUntil: '2020-01-01', lines: [{ productId: env.product, quantity: '1' }] },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-exp-' + stamp,
+  })
+  expectStatus('and a quote born expired is refused too', expiredQuote.response, 422, expiredQuote.body)
+
+  const sold = await call(`/api/v1/quotations/${quote?.id}/convert`, {
+    method: 'POST',
+    body: { terminalId: env.terminal, registerId: env.registerId, payments: [{ method: 'cash', amount: Number(quote?.total) }] },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-convert-' + stamp,
+  })
+  expectStatus('the quote converts to a real receipt', sold.response, 201, sold.body)
+  const soldReceipt = sold.body?.data?.receipt
+  check(
+    'and the quote records WHICH sale it became',
+    sold.body?.data?.quotation?.status === 'converted' &&
+      sold.body?.data?.quotation?.convertedSaleNo === soldReceipt?.receiptNo,
+    JSON.stringify({ st: sold.body?.data?.quotation?.status, no: sold.body?.data?.quotation?.convertedSaleNo }),
+  )
+  const soldTwice = await call(`/api/v1/quotations/${quote?.id}/convert`, {
+    method: 'POST',
+    body: { terminalId: env.terminal, registerId: env.registerId, payments: [{ method: 'cash', amount: Number(quote?.total) }] },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-convert2-' + stamp,
+  })
+  expectStatus('a converted quote cannot be sold again', soldTwice.response, 409, soldTwice.body)
+
+  const quoteVoid = await call(`/api/v1/sales/${soldReceipt?.id}/void`, {
+    method: 'POST',
+    body: { reason: 'verify suite: quotation smoke reversed' },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-void-' + stamp,
+  })
+  expectStatus('and the sale is reversed through the real void, not a delete', quoteVoid.response, 200, quoteVoid.body)
+
+  const declineTarget = await call('/api/v1/quotations', {
+    method: 'POST',
+    body: { lines: [{ productId: env.product, quantity: '1' }] },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-dec-' + stamp,
+  })
+  const declined = await call(`/api/v1/quotations/${declineTarget.body?.data?.id}/decline`, {
+    method: 'POST',
+    body: { reason: 'customer went elsewhere' },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-decl-' + stamp,
+  })
+  check('decline closes the paper with its reason', declined.body?.data?.status === 'declined' && declined.body?.data?.declinedReason === 'customer went elsewhere', JSON.stringify(declined.body?.data?.status))
+  const closedAgain = await call(`/api/v1/quotations/${declineTarget.body?.data?.id}/decline`, {
+    method: 'POST',
+    body: { reason: 'too late' },
+    cookie: counterCookie,
+    requestKey: 'verify-quote-decl2-' + stamp,
+  })
+  expectStatus('and a closed quote does not reopen', closedAgain.response, 409, closedAgain.body)
+
+  section('catalog master over HTTP')
+  // The products endpoints added with 0010, driven the way the screen will drive them.
+  // The products created here are TIDIED at the end of the section: unlike the money
+  // fixtures, nothing is allowed to reference them, so leaving them would just grow the
+  // catalog a little every run until the list test reads its own history.
+  const anyUnit = (await db.query('SELECT id, name FROM units ORDER BY name LIMIT 1')).rows[0]
+  const smokeSku = `verify-${Date.now(
+  )}-cat`
+  const smokeBody = {
+    sku: smokeSku,
+    barcode: `9${String(Date.now()).padEnd(12, '0').slice(0, 12)}`,
+    name: 'Verification catalog item',
+    price: '19.99',
+    cost: '10.00',
+    reorderPoint: '24',
+    unitId: anyUnit.id,
+    status: 'active',
+    loyaltyMode: 'fixed',
+    loyaltyPoints: '2.00',
+    units: [{ unitId: anyUnit.id, fraction: '1', altBarcodes: [], costPrice: '10.00' }],
+    channelPrices: [{ channelCode: 'RETAIL', unitId: anyUnit.id, price: '17.50', discount: '2.50' }],
+    thresholds: [{ unitId: anyUnit.id, min: '5', max: '100', reorderAlert: '10' }],
+  }
+
+  const noKey = await call('/api/v1/products', { method: 'POST', body: smokeBody, cookie: ownerCookie })
+  expectStatus('filing a product without a request key is refused', noKey.response, 422, noKey.body)
+
+  const createKey = newKey()
+  const createdProduct = await call('/api/v1/products', { method: 'POST', body: smokeBody, cookie: ownerCookie, requestKey: createKey })
+  expectStatus('the owner can file a product with its grids', createdProduct.response, 201, createdProduct.body)
+  const productId = createdProduct.body?.data?.id
+  check(
+    'money and grids come back as stored strings',
+    createdProduct.body?.data?.price === '19.99' &&
+      createdProduct.body?.data?.channelPrices?.[0]?.price === '17.50' &&
+      createdProduct.body?.data?.thresholds?.[0]?.min === '5.000',
+    JSON.stringify({ price: createdProduct.body?.data?.price, cp: createdProduct.body?.data?.channelPrices, th: createdProduct.body?.data?.thresholds }),
+  )
+
+  const replayedCreate = await call('/api/v1/products', { method: 'POST', body: smokeBody, cookie: ownerCookie, requestKey: createKey })
+  check(
+    'the same key replays the first answer rather than filing a second product',
+    replayedCreate.response.status === 200 && replayedCreate.body?.data?.id === productId,
+    `${replayedCreate.response.status} ${replayedCreate.body?.data?.id === productId ? 'same id' : 'different id'}`,
+  )
+
+  const dupe = await call('/api/v1/products', {
+    method: 'POST',
+    body: { ...smokeBody, barcode: `${smokeBody.barcode}9` },
+    cookie: ownerCookie,
+    requestKey: newKey(),
+  })
+  expectStatus('a second product on one SKU is refused, in words', dupe.response, 409, dupe.body)
+
+  const cashierFile = await call('/api/v1/products', { method: 'POST', body: smokeBody, cookie: cashierCookie, requestKey: newKey() })
+  expectStatus('a cashier without products.manage is refused', cashierFile.response, 403, cashierFile.body)
+
+  const detail = await call(`/api/v1/products/${productId}`, { cookie: ownerCookie })
+  expectStatus('the whole record reads back', detail.response, 200, detail.body)
+  check('the detail carries the unit grid and the VAT-free loyalty override', (detail.body?.data?.units ?? []).length === 1 && detail.body?.data?.loyaltyMode === 'fixed', JSON.stringify(detail.body?.data?.units ?? null))
+
+  const badLoyalty = await call(`/api/v1/products/${productId}`, { method: 'PATCH', body: { loyaltyMode: 'fixed', loyaltyPoints: '0' }, cookie: ownerCookie })
+  expectStatus('fixed loyalty earning zero is refused before the write', badLoyalty.response, 422, badLoyalty.body)
+
+  const patchPrice = await call(`/api/v1/products/${productId}`, { method: 'PATCH', body: { price: '21.50', description: 're-priced for the suite' }, cookie: ownerCookie })
+  expectStatus('a scalar patch lands', patchPrice.response, 200, patchPrice.body)
+  check(
+    'and it moves only the fields sent',
+    patchPrice.body?.data?.price === '21.50' && patchPrice.body?.data?.cost === '10.00' && (patchPrice.body?.data?.channelPrices ?? []).length === 1,
+    JSON.stringify({ price: patchPrice.body?.data?.price, cost: patchPrice.body?.data?.cost }),
+  )
+
+  const catalogPage = await call('/api/v1/products?limit=200', { cookie: ownerCookie })
+  expectStatus('the catalog lists as a keyset page', catalogPage.response, 200, catalogPage.body)
+  check(
+    'the new product is findable by sku',
+    catalogPage.body?.data?.some((row) => row.sku === smokeSku) === true && typeof catalogPage.body?.meta?.hasMore === 'boolean',
+    String(catalogPage.body?.data?.length),
+  )
+  const catalogSearch = await call(`/api/v1/products?q=${encodeURIComponent(smokeSku)}`, { cookie: ownerCookie })
+  check('the same list filters by the search box', catalogSearch.body?.data?.length === 1 && catalogSearch.body?.data?.[0]?.sku === smokeSku, JSON.stringify(catalogSearch.body?.data?.map((r) => r.sku) ?? null))
+
+  const masters = await Promise.all([
+    call('/api/v1/units', { cookie: ownerCookie }),
+    call('/api/v1/categories', { cookie: ownerCookie }),
+    call('/api/v1/brands', { cookie: ownerCookie }),
+    call('/api/v1/vat-types', { cookie: ownerCookie }),
+    call('/api/v1/price-channels', { cookie: ownerCookie }),
+  ])
+  check(
+    'every master answers the back office',
+    masters.every((m) => m.response.status === 200 && Array.isArray(m.body?.data)),
+    masters.map((m) => m.response.status).join('/'),
+  )
+  check(
+    'the shelf channel is RETAIL and is the only default',
+    (masters[4].body?.data ?? []).filter((c) => c.isDefault).length === 1 && (masters[4].body?.data ?? []).some((c) => c.code === 'RETAIL' && c.isDefault),
+    JSON.stringify((masters[4].body?.data ?? []).map((c) => [c.code, c.isDefault, c.status])),
+  )
+
+  const secondDefault = await call('/api/v1/price-channels', { method: 'POST', body: { code: 'VER2', name: 'Verification list', isDefault: true }, cookie: ownerCookie, requestKey: newKey() })
+  expectStatus('creating a list AS the shelf demotes the old one rather than clashing', secondDefault.response, 201, secondDefault.body)
+  const afterDefault = await call('/api/v1/price-channels', { cookie: ownerCookie })
+  check(
+    'and RETAIL is no longer the default',
+    (afterDefault.body?.data ?? []).filter((c) => c.isDefault).map((c) => c.code).join() === 'VER2',
+    JSON.stringify((afterDefault.body?.data ?? []).map((c) => [c.code, c.isDefault])),
+  )
+  // Put the shelf back before anything else can read it, then retire the fixture list.
+  const retailId = (afterDefault.body?.data ?? []).find((c) => c.code === 'RETAIL')?.id
+  await call(`/api/v1/price-channels/${retailId}/default`, { method: 'POST', body: {}, cookie: ownerCookie })
+  await call(`/api/v1/price-channels/${secondDefault.body?.data?.id}`, { method: 'PATCH', body: { status: 'archived' }, cookie: ownerCookie })
+  const restored = await call('/api/v1/price-channels', { cookie: ownerCookie })
+  check('moving the designation back lands in one command', (restored.body?.data ?? []).some((c) => c.code === 'RETAIL' && c.isDefault) && (restored.body?.data ?? []).filter((c) => c.isDefault).length === 1)
+
+  const cycleChild = await call('/api/v1/categories', { method: 'POST', body: { name: `verify-cycle-${Date.now()}` }, cookie: ownerCookie, requestKey: newKey() })
+  const cycleParent = await call('/api/v1/categories', { method: 'POST', body: { name: `verify-parent-${Date.now()}`, parentId: cycleChild.body?.data?.id }, cookie: ownerCookie, requestKey: newKey() })
+  const cycleBack = await call(`/api/v1/categories/${cycleChild.body?.data?.id}`, { method: 'PATCH', body: { parentId: cycleParent.body?.data?.id }, cookie: ownerCookie })
+  expectStatus('re-parenting a category under its own child is refused', cycleBack.response, 422, cycleBack.body)
+
+  // Tidying the catalog fixtures this section made: nothing references them, so they go.
+  await db.query('DELETE FROM product_channel_prices WHERE product_id = $1', [productId])
+  await db.query('DELETE FROM product_thresholds WHERE product_id = $1', [productId])
+  await db.query('DELETE FROM product_units WHERE product_id = $1', [productId])
+  await db.query('DELETE FROM products WHERE id = $1', [productId])
+  // Parent before child: `categories_parent_id_fkey` is RESTRICT, so the child that names
+  // the parent must not go first.
+  await db.query('DELETE FROM categories WHERE id = $1', [cycleParent.body?.data?.id])
+  await db.query('DELETE FROM categories WHERE id = $1', [cycleChild.body?.data?.id])
+  await db.query("DELETE FROM price_channels WHERE code = 'VER2'")
 
 }
 

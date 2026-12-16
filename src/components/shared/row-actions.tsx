@@ -45,10 +45,9 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { DIALOG_HEIGHTS, DIALOG_SIZES } from "@/components/shared/dialog-sizes";
 import { toast } from "sonner";
-import { describeUsages, type Usage } from "@/lib/data/relations";
+import { describeUsages, type Usage, type RowWriter } from "@/components/shared/row-usages";
 import { rowLabel, rowLabelKey } from "@/lib/row-label";
 import type { Column } from "@/components/shared/data-table-page";
-import type { Collection } from "@/lib/data/store";
 
 /** A single entry in a row's action menu. */
 export type RowAction<T> = {
@@ -134,7 +133,7 @@ export function RowActionsMenu<T extends { id: string }>({
   columns: Column<T>[];
   /** Human name for the row, used in the dialog headings and delete prompt. */
   name?: string;
-  collection?: Collection<T>;
+  collection?: RowWriter<T>;
   onView?: (row: T) => void;
   onEdit?: (row: T) => void;
   onDelete?: (row: T) => void;
@@ -226,14 +225,14 @@ export function RowActionsMenu<T extends { id: string }>({
     const removed = row;
     collection.remove(removed.id);
     setDeleteOpen(false);
-    // The store is in memory and add() honours a supplied id, so Undo can put
-    // the row back. It rejoins the end of the list rather than its old slot.
-    toast.success(`${label} deleted`, {
-      action: {
-        label: "Undo",
-        onClick: () => collection.add(removed as unknown as Omit<T, "id"> & { id: string }),
-      },
-    });
+    // Undo only when the writer can put the row back: an in-memory store can, an
+    // API-backed screen cannot un-ring a delete and must not offer the button.
+    toast.success(
+      `${label} deleted`,
+      collection.add
+        ? { action: { label: "Undo", onClick: () => collection.add?.(removed) } }
+        : undefined,
+    );
   }
 
   return (

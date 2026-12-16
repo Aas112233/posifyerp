@@ -81,3 +81,32 @@ export const createSaleSchema = z.object({
 
 export type CreateSaleRequest = z.infer<typeof createSaleSchema>
 export type SaleLineInput = z.infer<typeof saleLineSchema>
+
+/**
+ * The only fields a posted sale may be corrected in.
+ *
+ * Money is absent on purpose. Lines, prices, discounts, tax and tenders are the legal
+ * document the customer is holding; editing them in place would make the paper and the book
+ * disagree and erase the evidence that the original amount was ever taken. A wrong amount is
+ * corrected by voiding the receipt (which keeps its number and reverses stock, drawer and
+ * gift-card value) and ringing a new one; goods coming back are a return.
+ *
+ * What remains is attribution: who the sale belongs to and which trading day it lands on.
+ * The day needs `sales.backdate` and an open period, both checked in the service because they
+ * live in the database; the contract only refuses a body that has nothing to change.
+ */
+export const updateSaleSchema = z
+  .object({
+    /** `null` clears the customer back to a walk-in; omitted leaves it alone. */
+    customerId: z.string().uuid().nullable().optional(),
+    saleOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.').optional(),
+    backdateReason: z.string().trim().min(3).max(300).optional(),
+  })
+  // Strict so an attempt to send a price, line or total is refused by name instead of being
+  // silently stripped and read as "nothing changed".
+  .strict()
+  .refine((value) => value.customerId !== undefined || value.saleOn !== undefined, {
+    message: 'Nothing to change.',
+  })
+
+export type UpdateSaleInput = z.infer<typeof updateSaleSchema>

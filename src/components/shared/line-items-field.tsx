@@ -20,13 +20,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ProductBrowserButton, ProductCombobox } from "@/components/shared/product-picker";
-import { productsStore, unitsStore } from "@/lib/data/collections";
-import { useCollection } from "@/lib/data/store";
-import { lineTotal } from "@/lib/data/documents";
-import { formatQty, round3, toBase } from "@/lib/data/uom";
+import { lineTotal } from "@/lib/document-math";
+import { formatQty, round3, toBase } from "@/lib/uom";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { cn, currencySymbol, roundMoney } from "@/lib/utils";
-import type { ProductPurpose } from "@/lib/data/product-search";
+import { useProductLookup, useUnits, type ProductDetail, type ProductPurpose } from "@/lib/api/catalog";
 
 // Column templates as arrays: the optional "last cost" column slots in right
 // after the price, so the typist compares against history while typing. One
@@ -208,16 +206,25 @@ export function LineItemsField<T extends FieldValues>({
   // gross, so every auto-fill is grossed up before it is written.
   const toCanonical = (net: number) => (pricePair && inclusive ? roundMoney(net * taxFactor) : net);
 
-  // O(1) id lookups through the store index; a per-render `.find()` over the
-  // catalog would make every keystroke linear in catalog size.
-  const findProduct = (id?: string) => (id ? productsStore.find(id) : undefined);
-  const priceOf = (product: { cost?: number; price?: number } | undefined) =>
-    product ? (purpose === "purchase" ? product.cost : product.price) : undefined;
+  // A document line holds only a product id, so each unknown id is read once from
+  // `/api/v1/products/:id` and remembered for the life of the editor. Fetching the whole
+  // catalog to price one row is the "load a table to draw a form" cost AGENTS.md forbids.
+  const { find: findProduct } = useProductLookup();
+  /**
+   * The catalog price to auto-fill into the price cell.
+   *
+   * `price` and `cost` arrive as decimal strings because the columns are numeric(14,2). The
+   * parse happens at the display edge: it seeds an input the operator may overwrite, and the
+   * body the form submits carries whatever they leave there. No total is ever rebuilt from
+   * it — the server prices the document again from the costs it receives.
+   */
+  const priceOf = (product: ProductDetail | undefined) =>
+    product ? Number(purpose === "purchase" ? product.cost : product.price) : undefined;
 
-  // The master unit list backs the unit picker here exactly as it backs the
-  // product form: abbreviation is the unit code, a fixed unit carries its
-  // fraction. A reference table of tens of rows, indexed once per snapshot.
-  const unitRows = useCollection(unitsStore);
+  // The master unit list backs the unit picker here exactly as it backs the product form:
+  // abbreviation is the unit code, a fixed unit carries its fraction. Tens of rows, one read;
+  // a product row names its unit, and only the master knows what that name prints as.
+  const { rows: unitRows } = useUnits();
   const unitCodeByName = React.useMemo(() => new Map(unitRows.map((u) => [u.name, u])), [unitRows]);
 
   /** "Carton (ctn ×24)" / "Piece (pc)" — the typist sees what the qty means. */
@@ -230,20 +237,23 @@ export function LineItemsField<T extends FieldValues>({
   /** The units a line may be typed in: always the base first, then alternates. */
   function unitsOf(productId?: string): LineUnit[] {
     const p = findProduct(productId);
-    if (!p) return [];
+    // No base unit means the product cannot be typed in anything: a line in "nothing" is
+    // a quantity nobody can convert, so the picker offers no unit rather than inventing one.
+    if (!p || !p.unitName) return [];
     const base: LineUnit = {
       unitName: p.unitName,
       unitCode: unitCodeByName.get(p.unitName)?.abbreviation ?? "",
       fraction: 1,
-      costPrice: p.cost,
+      costPrice: Number(p.cost),
     };
-    const alt = (p.productUnits ?? [])
+    const alt = (p.units ?? [])
+      .map((u) => ({ ...u, fraction: Number(u.fraction) }))
       .filter((u) => u.unitName !== base.unitName && Number.isFinite(u.fraction) && u.fraction > 0)
       .map((u) => ({
         unitName: u.unitName,
         unitCode: u.unitCode || unitCodeByName.get(u.unitName)?.abbreviation || "",
         fraction: u.fraction,
-        costPrice: u.costPrice,
+        costPrice: Number(u.costPrice),
       }));
     return [base, ...alt];
   }
@@ -316,15 +326,20 @@ export function LineItemsField<T extends FieldValues>({
     setValue(`${name}.${index}.fraction` as never, u.fraction as never);
     const current = Number(line?.unitCost) || 0;
     const prevUnit = unitOf({ ...line, unitName: line?.unitName });
+    // A pack's own cost when the supplier filed one, otherwise the base cost scaled by the
+    // pack size — the same rule the picker uses, so switching units cannot change a price
+    // that the operator did not touch by a second path.
+    const baseCost = Number(p.cost)
+    const basePrice = Number(p.price)
     const previousAuto = toCanonical(
       purpose === "purchase"
-        ? (prevUnit?.costPrice ?? Math.round((p.cost ?? 0) * (prevUnit?.fraction ?? 1) * 100) / 100)
-        : Math.round((p.price ?? 0) * (prevUnit?.fraction ?? 1) * 100) / 100,
+        ? (prevUnit?.costPrice ?? Math.round(baseCost * (prevUnit?.fraction ?? 1) * 100) / 100)
+        : Math.round(basePrice * (prevUnit?.fraction ?? 1) * 100) / 100,
     );
     const auto = toCanonical(
       purpose === "purchase"
-        ? (u.costPrice ?? Math.round((p.cost ?? 0) * u.fraction * 100) / 100)
-        : Math.round((p.price ?? 0) * u.fraction * 100) / 100,
+        ? (u.costPrice ?? Math.round(baseCost * u.fraction * 100) / 100)
+        : Math.round(basePrice * u.fraction * 100) / 100,
     );
     if (current === 0 || current === previousAuto) {
       setValue(`${name}.${index}.unitCost` as never, auto as never);
@@ -607,7 +622,10 @@ export function LineItemsField<T extends FieldValues>({
             (() => {
               const p = findProduct(watched?.productId);
               const u = unitOf(watched ?? {});
-              const base = p ? (stockOf?.(p.id) ?? p.stock) : undefined;
+              // `stock` is the server's decimal string for THIS branch, in base units. The
+              // parse only picks the comparison; the figure shown is decomposed from the
+              // string's value by `formatQty`, never re-rounded into a different quantity.
+              const base = p ? (stockOf?.(p.id) ?? Number(p.stock)) : undefined;
               const need = toBase(Number(watched?.quantity) || 0, u?.fraction);
               // Only a host that names where the goods actually sit (a transfer's
               // origin) gets a hard shortfall flag. On purchase documents the
@@ -618,7 +636,7 @@ export function LineItemsField<T extends FieldValues>({
               // Decomposed, never divided: 25 pieces of a 24 carton reads
               // "1 Carton + 1 Piece", a figure the shelf agrees with. A rounded
               // quotient ("1.042 Carton") is not a quantity anyone can pick up.
-              const units = { unitName: u?.unitName, fraction: u?.fraction, baseUnitName: p?.unitName };
+              const units = { unitName: u?.unitName, fraction: u?.fraction, baseUnitName: p?.unitName ?? undefined };
               return (
                 <span
                   className={cn("flex h-8 flex-col justify-center text-xs tabular-nums", short ? "text-red-600 dark:text-red-400" : "text-muted-foreground")}

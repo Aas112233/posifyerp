@@ -145,7 +145,7 @@ export type PriceChannelRow = {
 export type ProductThreshold = {
   unitName: string;
   /** All three are counted in `unitName`, not in base units — convert with
-   * lib/data/uom toBase before comparing them with an on-hand figure. */
+   * lib/uom toBase before comparing them with an on-hand figure. */
   min: number;
   max: number;
   reorderAlert: number;
@@ -445,7 +445,7 @@ export type SaleLine = {
   sku: string;
   /**
    * What the cashier typed. The stock ledger converts it with `fraction`
-   * (lib/data/uom toBase) because stock is stored in base units; the money on
+   * (lib/uom toBase) because stock is stored in base units; the money on
    * this line is quantity × unitPrice, in the same typed unit. Absent fraction
    * means the line was rung in base units, which is what the till does today.
    */

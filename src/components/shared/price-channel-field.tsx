@@ -2,11 +2,16 @@
 
 // A customer's price list, chosen on the customer form and read by the till.
 //
-// The value stored is the channel's *code*, because that is what products price
-// themselves with too — the two halves of the rule meet on a string instead of on
-// an id that only this form understands. A customer already on a retired list keeps
-// seeing it here, so editing their name cannot silently move them onto the shelf
-// price; changing the field is the decision, not a side effect of saving.
+// The value stored is the channel's *code*, because that is what products price themselves
+// with too — the two halves of the rule meet on a string instead of on an id that only this
+// form understands. A customer already on a retired list keeps seeing it here, so editing
+// their name cannot silently move them onto the shelf price; changing the field is the
+// decision, not a side effect of saving.
+//
+// WHY THE LIST IS FETCHED AND THE RETIRED ONES KEPT: the master endpoint returns active and
+// archived channels because past sales reference both. Offering only the active ones would
+// make an edit form drop a customer's existing list on save, which is a silent re-pricing of
+// every future sale to that customer.
 
 import * as React from "react";
 import type { Control, FieldValues, Path } from "react-hook-form";
@@ -19,12 +24,33 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
-import { priceChannelsStore } from "@/lib/data/collections";
-import { useCollection } from "@/lib/data/store";
-import { channelItems } from "@/lib/data/pricing";
+import { usePriceChannels, type PriceChannelOption } from "@/lib/api/catalog";
 
 /** Stand-in for "this customer has no list" inside the select. */
 const NONE = "__none__";
+
+type ChannelItem = { value: string; label: string };
+
+/**
+ * The channels a form may offer, as select items.
+ *
+ * `keep` is the code already on the row being edited: an archived list is normally hidden,
+ * but hiding the one this customer is on would look like a data loss and invite the operator
+ * to "fix" it by choosing something else.
+ */
+export function channelItems(channels: PriceChannelOption[], keep?: string): ChannelItem[] {
+  return channels
+    .filter((channel) => channel.status === "active" || channel.code === keep)
+    .map((channel) => ({
+      value: channel.code,
+      label:
+        channel.status === "archived"
+          ? `${channel.name} (retired)`
+          : channel.isDefault
+            ? `${channel.name} (default)`
+            : channel.name,
+    }));
+}
 
 export function PriceChannelField<T extends FieldValues>({
   control,
@@ -40,12 +66,14 @@ export function PriceChannelField<T extends FieldValues>({
   /** The code on the row being edited, so a retired list stays selectable. */
   current?: string;
 }) {
-  // Subscribe so a channel created on the Price channels screen shows up in a form
-  // that is already open. A master of a handful of rows; the cost is that list.
-  useCollection(priceChannelsStore);
-  // A picker needs a real value for "nothing chosen"; the record stores "". The
-  // sentinel never leaves this component.
-  const items = [{ value: NONE, label: "Base sale price (no list)" }, ...channelItems({ keep: [current] })];
+  const { rows: channels, loading, error } = usePriceChannels();
+  // A picker needs a real value for "nothing chosen"; the record stores "". The sentinel
+  // never leaves this component.
+  const items: ChannelItem[] = [
+    { value: NONE, label: "Base sale price (no list)" },
+    ...channelItems(channels, current),
+  ];
+
   return (
     <RhfField
       control={control}
@@ -56,6 +84,7 @@ export function PriceChannelField<T extends FieldValues>({
         <Select
           items={items}
           value={(value as string) || NONE}
+          disabled={loading || Boolean(error)}
           onValueChange={(v) => {
             const next = String(v ?? "");
             onChange(next === NONE ? "" : next);
@@ -67,7 +96,7 @@ export function PriceChannelField<T extends FieldValues>({
             className={cn("w-full", invalid && "border-destructive")}
             aria-invalid={invalid}
           >
-            <SelectValue placeholder="Base sale price (no list)" />
+            <SelectValue placeholder={loading ? "Loading price lists…" : "Base sale price (no list)"} />
           </SelectTrigger>
           <SelectContent>
             {items.map((item) => (

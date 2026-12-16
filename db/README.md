@@ -19,6 +19,8 @@ Run them through npm, so the repo's own `pg` is resolvable:
 | Command | What it does | Connects as |
 | --- | --- | --- |
 | `npm run db:setup` | Creates the database (`TEMPLATE template0 ENCODING 'UTF8'`), the runtime role, applies the chain, grants runtime rights, writes `.env.local` with fresh secrets | `postgres` |
+| `npm run db:tunnel` | Opens the local `127.0.0.1:5432` forward that `.env.local` points at. It is a foreground command: the database is unreachable the moment this window closes | your SSH key |
+| `npm run db:tunnel:keep` | The same forward, supervised. Checks every 15 s by asking Postgres `select 1` and re-opens `ssh` when the port goes quiet, which is what a laptop waking from sleep needs — `ServerAliveInterval` cannot fire from inside suspend. `--interval <s>`, `--target <ssh-host>`, `--remote-port <port>` | your SSH key |
 | `npm run db:migrate` | Applies pending migrations in filename order, one transaction each | owner |
 | `npm run db:status` | Applied / pending / **drift**, read-only | `posify_app` |
 | `npm run db:export` | Regenerates the `db/schema.sql` snapshot | owner |
@@ -31,9 +33,45 @@ Run them through npm, so the repo's own `pg` is resolvable:
 regenerating the pepper would invalidate every stored password hash, which is a much bigger
 action than "recreate my dev database".
 
-Windows note: `CREATE DATABASE … LC_COLLATE 'C'` is rejected by this server, because the
-cluster's default collation is not `C`. The database inherits the server collation and sets
-only `TEMPLATE template0 ENCODING 'UTF8'`.
+## Where the development database lives
+
+As of 2026-12-11 it is **not on this machine**: `posify` runs on PostgreSQL 16.16 on the Oracle
+Cloud instance (`oracle-oci` in `~/.ssh/config`), and `.env.local` reaches it through
+`npm run db:tunnel`. Three things follow from that and are worth knowing before the first
+"the database is gone" moment:
+
+- **The tunnel is the only route.** That server has `listen_addresses = 'localhost'`, so nothing
+  reaches it from outside the box. If `db:status` says it cannot connect while the server is
+  obviously up, the forward is not — port 5432 is then either free or, worse, held by a local
+  cluster answering under the same name.
+- **Two roles, as designed.** `posify_owner` owns the schema and is what `DATABASE_ADMIN_URL`
+  carries; `posify_app` is the runtime role with `CONNECTION LIMIT 40`. The cluster superuser is
+  peer-authenticated on the box and appears in no env file, which is why `db:setup`'s
+  "connect as `postgres`" column does not describe this install: provisioning here was done with
+  `sudo -u postgres psql` on the server.
+- **Every statement pays a round trip.** A screen sweep measures 150-900 ms per route against it,
+  where a local cluster was faster. That is the price of a development database that survives a
+  reinstall of the laptop, and it is why the checks in this repository are written as one script
+  that signs in once rather than a loop that reconnects per assertion.
+
+The `CREATE DATABASE` in `db:setup` sets only template and encoding, never `LC_COLLATE 'C'`: the
+portable Windows cluster this project also ran on rejects that clause, because its default
+collation is not `C`. `scripts/db.mjs` carries the reason next to the statement.
+
+`db:export` shells out to `pg_dump`, so it needs that binary **on the machine running the
+command**, not on the machine holding the data. A development database reached through a tunnel —
+`ssh -N -L 127.0.0.1:5432:127.0.0.1:5432 <host>` — gives `migrate` and `status` a server and gives
+`export` nothing, which surfaces as `spawnSync pg_dump ENOENT`. The fix is to dump with the far
+side's own client and the same flags the script passes, under this file's generated header:
+
+```powershell
+ssh <host> sudo -n -u postgres pg_dump -d posify --schema=public --schema-only --no-owner --no-privileges
+```
+
+`--schema-only` still matters here as much as it does in the script (see its comment): a snapshot
+is the shape of the database, never its Argon2id hashes and counters. And use the **server's major
+version**: a `pg_dump` 18 snapshot of a 16 server reorders and recomments the entire file, which
+buries a migration's five index lines under several thousand lines of formatting churn.
 
 ## How the runner works
 
@@ -95,6 +133,18 @@ psql "postgresql://posify_app:…@127.0.0.1:5432/posify" -c "create table public
 
 | `0008_maintenance_sweeps.sql` | `pos_purge_expired_sessions()`, `pos_purge_expired_claims()`, `pos_purge_login_attempts()` | The retention rule is stated **once, in the database**, because two callers must agree: the app's `purgeExpiredSessions()` / `purgeExpiredClaims()` and `npm run db:maintenance`. Copied SQL is how a cleanup job ends up deleting at different ages depending on who ran it. None is `SECURITY DEFINER`, and `pos_audit_events` is deliberately out of scope — the append-only trigger from 0001 is a boundary the sweep does not cross. |
 
+
+| `0012_purchase_backend.sql` | Monthly + DEFAULT partitions for `purchase_invoice_lines`; the payable collapse; `purchasing.manage`; `v_supplier_balance_drift`, `v_payables_aging` | The table had been `PARTITION BY RANGE (issued_at)` since 0001 with **no partition of any kind**, so the first real delivery would have failed with "no partition of relation … in which to insert". Monthly partitions keep retention a drop; the DEFAULT exists because the runtime role cannot run DDL, so the application cannot create next December for itself. The duplicate payable columns (`purchase_invoices.paid/.status/.due_at`, `suppliers.overdue_balance`) were dropped **while empty** — dropping them from years of invoices would leave a payables figure with no answerable owner |
+
+| `0013_purchase_backend_followup.sql` | `purchase_return_lines` unit snapshot + generated `quantity_base`; `supplier_payments` back-date columns and idempotency stamp; `purchasing.backdate`; the trigram and keyset indexes | A return line with only `quantity` and `unit_cost` can mean the paper’s quantity or the base quantity, but not both — the same trap `0001` solved for every other line table. The indexes are the four searches this module added (`order_no`/`invoice_no` substring, `bill_no` exact, the payables keyset) |
+
+| `0015_report_grants_and_reads.sql` | `reports.purchasing`, `reports.staff`; the five indexes the report reads walk (`expenses`, `customers`, `purchase_orders`, `registers`, `sale_returns`) | The catalogue has five report areas and the permission table had three grants for them. Supplier money and people were the two that should not arrive by accident, so they got their own rows instead of a redefinition of an existing tick box — unchecking `reports.sales` must still stop a manager reading the drawer report. **No role is granted by this migration**: the seed adds the two ids only to roles that already hold the whole reporting namespace. The indexes follow the rule above — each one is the access path of one report that would otherwise sequential-scan a table growing with trading |
+
+> **Numbering collision to settle:** `0013_counts_and_opening.sql` (stock counts) and
+> `0013_purchase_backend_followup.sql` were both written against `0012` and both are applied,
+> in filename order, with separate ledger rows. The chain runs correctly; the number does not
+> identify one file. Whoever next touches the chain should renumber the file whose code is not
+> yet merged and record it with `db:rehash` — not silently edit an applied migration.
 ## Money invariants the schema itself enforces
 
 These are not conventions. Each is a `CHECK`, a `GENERATED` column, a trigger, or a view the
@@ -111,6 +161,12 @@ verification suite queries.
 | Derived-vs-stored drift is visible | `v_gift_card_balance_drift`, `v_loyalty_points_drift` return rows only when a materialised column disagrees with its ledger |
 | A receipt number is never reused | `next_receipt_number()` is `UPDATE … RETURNING` on `receipt_sequences`; `sales_receipt_no_key` is globally unique |
 | A retried request is one record | `idempotency_keys PRIMARY KEY (staff_id, key)` — the constraint *is* the atomic claim — plus `sales.idempotency_key` as the permanent business stamp |
+
+| A money document’s total is its own arithmetic | `purchase_invoices_total_is_the_arithmetic` — `total = round(subtotal − discount + tax + freight, 2)` cannot be false without the row failing to exist |
+| A payable is owed once | `supplier_bills.invoice_id` UNIQUE (one bill per invoice), `supplier_bills_cannot_owe_more_than_billed` (`0 <= paid <= total`), and `status` generated from those two figures rather than stored beside them |
+| A supplier’s payable reconciles | `suppliers.balance` is materialised and written by the same transaction as the bill, payment or credit note; `v_supplier_balance_drift` returns a row only when they disagree |
+| Overdue is a date, not a state | `suppliers.overdue_balance` was dropped (nothing could write it); `v_payables_aging` derives buckets from `due_on` against `CURRENT_DATE` |
+| A retried document is one document | `idempotency_key` on orders, invoices, payments and returns, each with a partial unique index — the replay claim expires, the stamp does not |
 | A void is not a delete | `sales.status` + `voided_at` / `voided_by` / `void_reason`; the row keeps its number |
 | An audit row cannot be edited away | `pos_audit_events` refuses later `UPDATE`/`DELETE` by trigger; `activity_log` is the general trail and is editable-by-retention instead. Money paths use `auditIn()`, so the audit row commits or the money does not |
 | A member belongs to one branch | `app_sessions (staff_id, branch_id)` is a composite FK onto `staff (id, branch_id)`, so a session cannot claim a branch that person does not belong to |
@@ -226,7 +282,7 @@ runs with `NODE_ENV=production`.
   question are the shop's decision, not the code's.
 - Rollups (`sales_daily`, `stock_daily`, `loyalty_daily`) are declared and nothing writes them,
   so a report that reads history still aggregates rows rather than a daily counter.
-- `goods_receipt_lines`, `journal_lines` and `stock_count_lines` have a primary key and nothing
+- `goods_receipts` is not written by the purchasing backend: this shop takes delivery on the- `goods_receipt_lines`, `journal_lines` and `stock_count_lines` have a primary key and nothing
   else. That is deliberate — no server path reads them yet, and an index is a permanent write tax
   on a table that will hold millions of rows. Each gets its index in the change that adds its
   read. The same reasoning is recorded inside `0006` for `stock_movements.reference`, the one

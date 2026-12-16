@@ -80,9 +80,9 @@ export type TillProduct = {
   sku: string
   name: string
   barcode: string | null
-  /** This product's unit price as the catalogue holds it. Display only — never submitted. */
+  /** This product's price as the catalogue holds it. Display only — never submitted.
+   *  The till's read carries no cost: who can open a counter is not entitled to the margin. */
   price: string
-  cost: string
   categoryId: string | null
   baseUnit: string | null
   /** This branch's stock, as a decimal string of base units. */
@@ -201,7 +201,7 @@ type ErrorEnvelope = {
 type SuccessEnvelope<T> = { data: T; meta?: Record<string, unknown> }
 
 type RequestOptions = {
-  method?: 'GET' | 'POST' | 'DELETE'
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
   body?: unknown
   /** Extra headers, e.g. the idempotency key. */
   headers?: Record<string, string>
@@ -321,6 +321,60 @@ export async function searchTillCatalog(params: {
   })
 
   return { rows: data, hasMore: meta.hasMore === true }
+}
+
+/** Who the browser's session currently belongs to — the web principal, or the counter staff after a PIN sign-in. */
+export type CurrentPrincipal = {
+  id: string
+  name: string
+  branchId: string
+  role: { id: string; name: string }
+  permissions: string[]
+}
+
+export async function getCurrentPrincipal(options: { signal?: AbortSignal } = {}): Promise<CurrentPrincipal> {
+  const { data } = await request<CurrentPrincipal>('/api/v1/auth/me', { signal: options.signal })
+  return data
+}
+
+/**
+ * Ends this browser's session.
+ *
+ * The endpoint revokes the stored session and clears the cookie, so the caller has to follow this with a
+ * real navigation: the shell already in memory still holds its menus, its branch and its principal, and a
+ * client-side route change would keep showing them. Answered with a body rather than 204 so a failure is
+ * distinguishable from a success instead of being assumed.
+ */
+export async function signOut(everywhere = false): Promise<void> {
+  await request<{ signedOut: boolean }>('/api/v1/auth/sign-out', { method: 'POST', body: { everywhere } })
+}
+
+/** What `POST /api/v1/pos/sign-in` answers with. The cookie is the credential; this is only display data. */
+export type CounterSignInResult = {
+  staff: { id: string; name: string; branchId: string; roleName: string }
+  terminal: { id: string; name: string }
+  expiresAt: string
+}
+
+/**
+ * Open the counter with a staff code and PIN.
+ *
+ * Anonymous endpoint, so this is the one call that may be made before anyone is signed in.
+ * On success the HttpOnly session cookie is replaced by the counter staff's session — every
+ * later request, including the sale, is attributed by the server to that member, which is the
+ * whole reason the PIN gate exists. No Idempotency-Key: a second sign-in mints a newer session
+ * the client would take anyway.
+ */
+export async function signInAtCounter(input: {
+  terminalId: string
+  identifier: string
+  pin: string
+}): Promise<CounterSignInResult> {
+  const { data } = await request<CounterSignInResult>('/api/v1/pos/sign-in', {
+    method: 'POST',
+    body: { terminalId: input.terminalId, identifier: input.identifier, pin: input.pin },
+  })
+  return data
 }
 
 /**
@@ -564,8 +618,7 @@ export async function printReceipt(saleId: string): Promise<PrintedReceipt> {
   return data
 }
 
-export async function createSale(
-  body: CreateSaleBody,
+export async function createSale(  body: CreateSaleBody,
   idempotencyKey: string,
 ): Promise<{ receipt: SaleReceipt; replayed: boolean }> {
   if (!idempotencyKey) {
@@ -588,3 +641,137 @@ export async function createSale(
     replayed: meta.replayed === true || response.headers.has('x-idempotency-original-status'),
   }
 }
+
+// ---------------------------------------------------------------------------
+// Till configuration — the readers and writers behind /pos/setup
+// ---------------------------------------------------------------------------
+
+/**
+ * Mirrors `src/lib/server/services/terminals.ts` `Terminal`. Money, rates and the rounding
+ * increment arrive as decimal strings; the numeric minutes are counts, not amounts.
+ */
+export type TerminalConfig = {
+  id: string
+  name: string
+  receiptPrefix: string
+  isActive: boolean
+  paperFormat: string
+  printOnSale: boolean
+  showLogo: boolean
+  showTin: boolean
+  showTaxLines: boolean
+  showItemCode: boolean
+  showCashier: boolean
+  showBarcode: boolean
+  headerText: string
+  footerText: string
+  returnPolicy: string
+  taxRate: string
+  vatTypeId: string | null
+  taxInclusive: boolean
+  roundingIncrement: string
+  quickAmounts: string[]
+  defaultCustomerName: string
+  requireShift: boolean
+  requireCustomer: boolean
+  customerAbove: string
+  allowDiscount: boolean
+  maxDiscountPercent: string
+  allowPriceChange: boolean
+  allowNegativeStock: boolean
+  enterAddsFirst: boolean
+  clearSearchAfterAdd: boolean
+  holdExpiryMinutes: number
+  requireApproval: boolean
+  voidWindowMinutes: number
+  cashOutLimit: string
+  /** Non-null while a shift runs on this till — setup must not offer to lose it. */
+  openRegisterId: string | null
+}
+
+export async function listTerminalConfigs(options: { signal?: AbortSignal } = {}): Promise<TerminalConfig[]> {
+  const { data } = await request<TerminalConfig[]>('/api/v1/pos/terminals', { signal: options.signal })
+  return data
+}
+
+/** A new till starts on the column defaults; only its name, prefix and paper are chosen at birth. */
+export async function createTerminalConfig(input: {
+  name: string
+  receiptPrefix: string
+  paperFormat?: string
+  idempotencyKey: string
+}): Promise<TerminalConfig> {
+  const { data } = await request<TerminalConfig>('/api/v1/pos/terminals', {
+    method: 'POST',
+    body: { name: input.name, receiptPrefix: input.receiptPrefix, paperFormat: input.paperFormat },
+    headers: { 'idempotency-key': input.idempotencyKey },
+  })
+  return data
+}
+
+/**
+ * The PATCH body. Numbers or decimal strings both satisfy the contract (`z.coerce`): the form
+ * holds strings that came from the server and numbers from fresh keystrokes, and neither may be
+ * quietly re-rounded on the way out.
+ */
+export type TerminalPatch = {
+  name?: string
+  receiptPrefix?: string
+  isActive?: boolean
+  paperFormat?: string
+  printOnSale?: boolean
+  showLogo?: boolean
+  showTin?: boolean
+  showTaxLines?: boolean
+  showItemCode?: boolean
+  showCashier?: boolean
+  showBarcode?: boolean
+  headerText?: string
+  footerText?: string
+  returnPolicy?: string
+  taxRate?: number | string
+  vatTypeId?: string | null
+  taxInclusive?: boolean
+  roundingIncrement?: number | string
+  quickAmounts?: (number | string)[]
+  defaultCustomerName?: string
+  requireShift?: boolean
+  requireCustomer?: boolean
+  customerAbove?: number | string
+  allowDiscount?: boolean
+  maxDiscountPercent?: number | string
+  allowPriceChange?: boolean
+  allowNegativeStock?: boolean
+  enterAddsFirst?: boolean
+  clearSearchAfterAdd?: boolean
+  holdExpiryMinutes?: number
+  requireApproval?: boolean
+  voidWindowMinutes?: number
+  cashOutLimit?: number | string
+}
+
+/** The PATCH accepts any subset; the service refuses a body that would change nothing. */
+export async function updateTerminalConfig(
+  terminalId: string,
+  patch: TerminalPatch,
+  idempotencyKey: string,
+): Promise<TerminalConfig> {
+  const { data } = await request<TerminalConfig>(`/api/v1/pos/terminals/${terminalId}`, {
+    method: 'PATCH',
+    body: patch,
+    headers: { 'idempotency-key': idempotencyKey },
+  })
+  return data
+}
+
+export async function setApprovalPin(
+  terminalId: string,
+  pin: string,
+): Promise<{ id: string; approvalPinSet: true }> {
+  const { data } = await request<{ id: string; approvalPinSet: true }>(
+    `/api/v1/pos/terminals/${terminalId}/approval-pin`,
+    { method: 'PUT', body: { pin } },
+  )
+  return data
+}
+

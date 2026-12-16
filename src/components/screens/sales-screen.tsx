@@ -1,6 +1,7 @@
 import { redirect } from 'next/navigation'
 
-import { SalesTable, type SaleRowView } from '@/components/screens/sales-table'
+import { SalesTable, type SaleRowView, type SaleTablePermissions } from '@/components/screens/sales-table'
+import { listAllows, PERMISSION } from '@/lib/permission-match'
 import { ApiError } from '@/lib/server/http/errors'
 import { currentPrincipal } from '@/lib/server/security/session'
 import { listSales } from '@/lib/server/services/sales'
@@ -72,5 +73,17 @@ export async function SalesScreen() {
     status: sale.status,
   }))
 
-  return <SalesTable rows={rows} hasMore={page.hasMore} />
+  // Hiding an action is cosmetic; the server re-checks every rule on the call. Passing the
+  // flags down keeps a cashier from being offered Void when their role does not carry it,
+  // and keeps the row menu honest about what this role can actually do.
+  const permissions: SaleTablePermissions = {
+    canEdit: listAllows(principal.permissions, PERMISSION.salesCreate),
+    canBackdate: listAllows(principal.permissions, PERMISSION.salesBackdate),
+    canVoid:
+      listAllows(principal.permissions, PERMISSION.salesVoid) ||
+      listAllows(principal.permissions, PERMISSION.salesVoidOwn),
+    canReturn: listAllows(principal.permissions, PERMISSION.salesVoid),
+  }
+
+  return <SalesTable rows={rows} hasMore={page.hasMore} permissions={permissions} />
 }

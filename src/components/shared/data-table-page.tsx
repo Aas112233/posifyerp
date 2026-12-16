@@ -18,9 +18,8 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RowActionsMenu, type RowAction } from "@/components/shared/row-actions";
 import { Pagination } from "@/components/shared/pagination";
-import { findUsages, type Usage } from "@/lib/data/relations";
+import type { RowWriter, Usage } from "@/components/shared/row-usages";
 import { labelOfRow } from "@/lib/row-label";
-import type { Collection } from "@/lib/data/store";
 import { cn } from "@/lib/utils";
 
 export type Column<T> = {
@@ -74,8 +73,8 @@ export function DataTablePage<T extends { id: string }>({
   summary?: React.ReactNode;
   emptyMessage?: string;
   toolbarExtra?: React.ReactNode;
-  /** Reactive store backing `rows`; enables the built-in Edit and Delete. */
-  collection?: Collection<T>;
+  /** Write side backing the built-in Edit and Delete; API screens pass onEdit/onDelete instead. */
+  collection?: RowWriter<T>;
   onView?: (row: T) => void;
   onEdit?: (row: T) => void;
   onDelete?: (row: T) => void;
@@ -267,13 +266,10 @@ export function DataTablePage<T extends { id: string }>({
                             onEdit={editHandler}
                             onDelete={onDelete}
                             extraActions={rowActions?.(row)}
-                            // Defaults to the declared relations: every table
-                            // passing a collection is protected without its own
-                            // wiring, and an empty registry just allows the delete.
-                            getUsages={
-                              getUsages ??
-                              (collection ? (target) => findUsages(collection, target) : undefined)
-                            }
+                            // Usage is the caller's to answer now: the server's FK
+                            // refusal is the real guard, and a screen that shows a
+                            // usage count fetched its own.
+                            getUsages={getUsages}
                           />
                         </div>
                       </TableCell>

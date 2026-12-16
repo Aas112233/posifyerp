@@ -18,7 +18,7 @@ import {
 } from "recharts";
 import { ChartTooltip } from "@/components/shared/chart-kit";
 import { Panel, PanelBody, PanelHeader } from "@/components/shared/panel";
-import { formatAxisValue, formatValue } from "@/components/reports/format-value";
+import { formatAxisValue, formatChartValue, formatValue, valueAsNumber } from "@/components/reports/format-value";
 import type { ReportColumn, ReportResult, ValueFormat } from "@/lib/reports/types";
 
 type Chart = NonNullable<ReportResult["chart"]>;
@@ -61,7 +61,7 @@ export function ReportChart({
 
   // Each series is formatted with its own measure's format and precision.
   const valueFormat = React.useCallback(
-    (value: number, key: string) => formatValue(value, formatFor(columns, key), decimalsFor(columns, key)),
+    (value: number, key: string) => formatChartValue(value, formatFor(columns, key), decimalsFor(columns, key)),
     [columns]
   );
 
@@ -71,7 +71,21 @@ export function ReportChart({
   const primaryFormat = formatFor(columns, primary.measure);
   const usesRightAxis = chart.series.some((series) => series.axis === "right");
 
-  const total = chart.data.reduce((sum, point) => sum + Number(point[primary.measure] ?? 0), 0);
+  // Recharts places bars and points with numbers, so the series get a numeric view of the same
+  // rows to be drawn. Nothing reads an amount out of this array: the legend below prints the
+  // measure's own string, and so do the table, the tiles and the CSV. A measure the period cannot
+  // answer is drawn as nothing rather than as a bar of `NaN` height.
+  const plotData = React.useMemo(
+    () =>
+      chart.data.map((point) => {
+        const row: Record<string, string | number> = { label: point.label ?? "" };
+        for (const series of chart.series) row[series.measure] = valueAsNumber(point[series.measure]) ?? 0;
+        return row;
+      }),
+    [chart.data, chart.series]
+  );
+
+  const total = plotData.reduce((sum, point) => sum + Number(point[primary.measure] ?? 0), 0);
 
   return (
     <Panel className="animate-rise">
@@ -102,10 +116,10 @@ export function ReportChart({
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart accessibilityLayer>
                   <ReTooltip
-                    content={<ChartTooltip names={names} valueFormat={(value) => formatValue(value, primaryFormat)} />}
+                    content={<ChartTooltip names={names} valueFormat={(value) => formatChartValue(value, primaryFormat)} />}
                   />
                   <Pie
-                    data={chart.data}
+                    data={plotData}
                     dataKey={primary.measure}
                     nameKey="label"
                     innerRadius={68}
@@ -123,15 +137,16 @@ export function ReportChart({
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
                 <span className="text-[10.5px] font-medium tracking-wide text-muted-foreground uppercase">Total</span>
                 <span className="text-[17px] font-semibold tracking-tight tnum">
-                  {formatValue(total, primaryFormat, 0)}
+                  {formatChartValue(total, primaryFormat, 0)}
                 </span>
               </div>
             </div>
 
             <ul className="min-w-0 flex-1 space-y-1">
               {chart.data.map((point, index) => {
-                const value = Number(point[primary.measure] ?? 0);
-                const share = total === 0 ? 0 : (value / total) * 100;
+                const numeric = valueAsNumber(point[primary.measure]);
+                const value = point[primary.measure] ?? "";
+                const share = numeric === null || total === 0 ? 0 : (numeric / total) * 100;
                 return (
                   <li key={String(point.label)} className="flex items-center gap-2 text-[12.5px]">
                     <span
@@ -155,7 +170,7 @@ export function ReportChart({
           <div className="h-[280px] w-full" role="img" aria-label={`${chart.label} for ${periodLabel}`}>
             <ResponsiveContainer width="100%" height="100%">
               {chart.type === "line" ? (
-                <LineChart data={chart.data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
+                <LineChart data={plotData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
                   <CartesianGrid strokeDasharray="4 6" stroke="var(--color-border)" vertical={false} />
                   <XAxis
                     dataKey="label"
@@ -194,7 +209,7 @@ export function ReportChart({
                   ))}
                 </LineChart>
               ) : chart.type === "composed" ? (
-                <ComposedChart data={chart.data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
+                <ComposedChart data={plotData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
                   <CartesianGrid strokeDasharray="4 6" stroke="var(--color-border)" vertical={false} />
                   <XAxis
                     dataKey="label"
@@ -256,7 +271,7 @@ export function ReportChart({
                   )}
                 </ComposedChart>
               ) : (
-                <BarChart data={chart.data} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
+                <BarChart data={plotData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }} accessibilityLayer>
                   <CartesianGrid strokeDasharray="4 6" stroke="var(--color-border)" vertical={false} />
                   <XAxis
                     dataKey="label"

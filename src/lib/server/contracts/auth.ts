@@ -23,6 +23,10 @@ export const MAX_PASSWORD_LENGTH = 256
 export const signInSchema = z.object({
   email: z.string().min(3).max(320).transform((v) => v.trim().toLowerCase()),
   password: z.string().min(1).max(MAX_PASSWORD_LENGTH),
+  // "Remember me" is a boolean, not a duration: the client asks to be remembered
+  // and the server decides for how long (`POSIFY_SESSION_REMEMBER_HOURS`). A
+  // client-supplied number here would let a form choose its own session lifetime.
+  remember: z.boolean().optional().default(false),
 })
 export type SignInRequest = z.infer<typeof signInSchema>
 

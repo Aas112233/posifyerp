@@ -8,6 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "db:setup": "node scripts/db.mjs setup",
+    "db:tunnel": "ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=4 -L 127.0.0.1:5432:127.0.0.1:5432 oracle-oci",
+    "db:tunnel:keep": "node scripts/db-tunnel-keep.mjs",
     "db:migrate": "node scripts/db.mjs migrate",
     "db:status": "node scripts/db.mjs status",
     "db:export": "node scripts/db.mjs export",
@@ -17,7 +19,13 @@
     "db:maintenance": "node scripts/db-maintenance.mjs",
     "verify": "node scripts/verify-backend.mjs",
     "verify:money": "node scripts/verify-money.mjs",
-    "verify:screens": "node scripts/verify-screens.mjs"
+    "verify:screens": "node scripts/verify-screens.mjs",
+    "verify:lists": "node scripts/verify-list-shapes.mjs",
+    "verify:inventory": "node scripts/verify-inventory.mjs",
+    "verify:purchases": "node scripts/verify-purchases.mjs",
+    "bones": "node scripts/bones.mjs",
+    "bones:here": "boneyard-js build",
+    "verify:bones": "node scripts/verify-bones.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
@@ -38,6 +46,7 @@
     "@radix-ui/react-switch": "^1.4.4",
     "@radix-ui/react-tabs": "^1.2.4",
     "@radix-ui/react-tooltip": "^1.4.4",
+    "boneyard-js": "^1.10.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",

@@ -42,8 +42,9 @@ operation loads a whole table; and nothing is claimed that was not proven.**
 
 - **Read before you write.** Forty screens already share `DataTablePage`, `FormDialog`,
   `shared/form-field`, `StatusBadge`, `relations.ts`, `documents.ts`, `lib/data/store`. Look for
-  the existing helper before inventing a second one. Writing a fresh table or a fresh dialog
-  when one exists is the most common way an agent makes this codebase worse.
+  the existing helper before inventing a second one (CodeGraph answers this in one command — see
+  *Finding code* below). Writing a fresh table or a fresh dialog when one exists is the most
+  common way an agent makes this codebase worse.
 - **One source of truth per fact.** A card balance, a stock level, a customer's spend, a
   receipt number: exactly one place decides it. If you add a second representation, you owe a
   reason and a reconciliation.
@@ -61,6 +62,59 @@ operation loads a whole table; and nothing is claimed that was not proven.**
   `node_modules/next/dist/docs/`. Component props: the component file. A guessed API is a
   defect with extra steps.
 - **Do not add a dependency to save 30 lines.** Every one is yours to maintain forever.
+
+## Finding code — CodeGraph, before you reach for Grep
+
+This repository is indexed by [CodeGraph](https://github.com/colbymchenry/codegraph): a local
+symbol graph — functions, types, imports and call edges — stored in `.codegraph/` and driven by
+the `codegraph` CLI. It answers "where is this", "who calls it", "what breaks if I change it" in
+one command instead of twenty file reads, and it is the cheapest way to obey *read before you
+write*.
+
+It indexes TypeScript, TSX and JS only. It knows nothing about the database, the SQL inside a
+template string, or whether the code is correct.
+
+**The commands worth memorising**
+
+| Question | Command |
+|---|---|
+| Is the index current? | `codegraph status` |
+| Where is this symbol? | `codegraph query postStock -l 10` |
+| One symbol, with its caller and callee trail | `codegraph node postStock` |
+| Who calls this? | `codegraph callers postStock --file src/lib/server/services/stock.ts` |
+| What does it call? | `codegraph callees postStock` |
+| What breaks if I change it? | `codegraph impact postStock` |
+| A file's symbol map plus its dependents | `codegraph node --file src/lib/server/services/stock.ts` |
+| Who implements this interface? | `codegraph implementations <symbol>` |
+| Which tests does my change touch? | `codegraph affected` |
+| Orientation in an unfamiliar area | `codegraph explore "how a sale posts stock"` |
+
+**Rules that stop it lying to you**
+
+- **`codegraph sync` after you edit, or before you trust a result.** The index is a snapshot. A
+  stale index answers confidently about code you have already changed, which is worse than no
+  index. `codegraph status` says whether it is stale; `codegraph index` rebuilds from scratch.
+- **`--file` whenever a name is ambiguous.** `postStock` exists twice in this repo — the demo
+  store at `src/lib/data/stock-posting.ts` and the server at `src/lib/server/services/stock.ts` —
+  and without `--file` the CLI reports both. Reading the wrong one is how the demo path gets
+  "fixed" while the API stays broken.
+- **Treat its source output as a `Read` you already did.** It re-reads from disk on the call and
+  prints the file verbatim, line-numbered. Do not open the same file again to "check" — that is
+  the duplication this tool exists to remove.
+- **`explore` is for orientation, not evidence.** It is broad and drifts on a vague query (ask it
+  about transfers and it will happily hand you `gift-cards.ts`). A call path is only proven by
+  `callers` / `node`; an "impact" list is a starting point for reading, not a test result.
+- **A graph is navigation, not proof.** It tells you where to look; it never tells you the code is
+  right. `npm run verify`, `verify:money`, `verify:inventory` and `verify:screens` are what prove
+  behaviour. "CodeGraph shows the path exists" is not a verification claim, and this project does
+  not accept one.
+- **It cannot replace `db/migrations/*.sql`.** Columns, enums and constraints are not in the
+  graph. A symbol named `stockPosted` proves a field exists in TypeScript; only the migration
+  proves the column exists in the database.
+- **The index is per machine and gitignored** (`.codegraph/`), so a fresh clone has none until
+  someone runs `codegraph init`. If `codegraph` is not on `PATH` — a shell started before the
+  install — call `%LOCALAPPDATA%\codegraph\current\bin\codegraph.cmd` directly, and
+  `codegraph upgrade` updates the binary.
 
 ## Domain rules — money
 

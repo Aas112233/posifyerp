@@ -1,32 +1,15 @@
-"use client";
+import { ModulePending } from "@/components/shared/module-pending";
 
-import { DataTablePage, type Column } from "@/components/shared/data-table-page";
-
-type Row = { id: string; date: string; description: string; in: number; out: number };
-
-const rows: Row[] = [
-  { id: "cb-1", date: "Dec 8", description: "Cash sales deposited", in: 8430.5, out: 0 },
-  { id: "cb-2", date: "Dec 8", description: "Cash payout", in: 0, out: 45 },
-  { id: "cb-3", date: "Dec 7", description: "Cash sales deposited", in: 12480.25, out: 0 },
-  { id: "cb-4", date: "Dec 7", description: "Petty cash — supplies", in: 0, out: 120 },
-];
-
-const columns: Column<Row>[] = [
-  { key: "date", header: "Date", cell: (r) => r.date, sortValue: (r) => r.date },
-  { key: "description", header: "Description", cell: (r) => <span className="font-medium">{r.description}</span> },
-  { key: "in", header: "Money in", align: "right", cell: (r) => <span className="tabular-nums text-emerald-600 dark:text-emerald-400">{r.in ? r.in.toLocaleString() : "—"}</span>, sortValue: (r) => r.in },
-  { key: "out", header: "Money out", align: "right", cell: (r) => <span className="tabular-nums text-red-600 dark:text-red-400">{r.out ? r.out.toLocaleString() : "—"}</span>, sortValue: (r) => r.out },
-];
-
+// This page rendered invented rows in a real-looking table. Removing them is not a step backwards:
+// a screen that says the data is not on the server yet costs credibility, a screen that shows a
+// fictional balance costs the shop a decision made on it.
 export default function Page() {
   return (
-    <DataTablePage
+    <ModulePending
       title="Cash Book"
-      description="Every movement through your cash drawers."
-      searchPlaceholder="Search entry…"
-      searchKeys={(r) => r.description}
-      columns={columns}
-      rows={rows}
+      description="Every cash and bank movement in a period, in date order."
+      tables={["cash_movements", "sale_payments", "expenses", "owner_loans"]}
+      needs="GET /api/v1/accounting/cash-book?from=&to= — one bounded period (the reports contract's 366-day cap applies app-wide), opening balance plus movements, closed periods read-only."
     />
   );
 }

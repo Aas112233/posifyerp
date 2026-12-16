@@ -27,7 +27,7 @@ import { query, withTransaction } from '../db/pool'
 import { ApiError } from '../http/errors'
 import { rolesHolding } from '../security/rbac'
 import { auditIn, posAuditIn } from '../audit'
-import { createSaleSchema } from '../contracts/sales'
+import { createSaleSchema, type UpdateSaleInput } from '../contracts/sales'
 import { decodeCursor, encodeCursor, PAGE_SIZE, toCursorPage, type CursorPage } from '../http/envelope'
 import type { Principal } from '../security/session'
 
@@ -35,6 +35,12 @@ export const listSalesSearchSchema = z.object({
   limit: z.coerce.number().int().min(1).max(PAGE_SIZE.max).default(PAGE_SIZE.default),
   cursor: z.string().max(2048).optional(),
   status: z.enum(['completed', 'voided', 'returned', 'part_returned', 'due']).optional(),
+  /**
+   * Exact receipt number. The returns picker starts from the paper in the customer's
+   * hand, and `sales_receipt_no_key` (UNIQUE) is the index this walks — no ILIKE, no
+   * partial scan: a receipt typed at a counter either exists or it does not.
+   */
+  receipt: z.string().trim().min(2).max(40).optional(),
 })
 export type ListSalesQuery = z.infer<typeof listSalesSearchSchema>
 
@@ -154,6 +160,7 @@ export async function listSales(
         AND ($2::sale_status IS NULL OR s.status = $2::sale_status)
         AND ($3::uuid IS NULL OR s.staff_id = $3::uuid)
         AND ($4::timestamptz IS NULL OR (s.created_at, s.id) < ($4::timestamptz, $5::uuid))
+        AND ($7::text IS NULL OR s.receipt_no = $7)
       ORDER BY s.created_at DESC, s.id DESC
       LIMIT $6`,
     [
@@ -163,6 +170,7 @@ export async function listSales(
       cursor?.createdAt ?? null,
       cursor?.id ?? null,
       limit + 1,
+      params.receipt ?? null,
     ],
   )
 
@@ -699,6 +707,27 @@ export async function createSale(
   input: CreateSaleInput,
   idempotencyKey: string,
 ): Promise<SaleReceipt> {
+  await assertSaleTiming(principal, input)
+  return withTransaction((client) => saleBody(client, principal, input, idempotencyKey))
+}
+
+/**
+ * The same write on a CALLER's transaction. `convertQuotation` needs it there: locking the
+ * quote, moving the money and recording the link is one business event, and one business
+ * event is one transaction — a convert that commits the sale and then fails to mark the
+ * quote leaves paper that sells the same basket twice.
+ */
+export async function createSaleWithin(
+  client: Parameters<typeof saleBody>[0],
+  principal: Principal,
+  input: CreateSaleInput,
+  idempotencyKey: string,
+): Promise<SaleReceipt> {
+  await assertSaleTiming(principal, input)
+  return saleBody(client, principal, input, idempotencyKey)
+}
+
+async function assertSaleTiming(principal: Principal, input: CreateSaleInput): Promise<void> {
   const today = localDay()
   const saleOn = input.saleOn ?? today
   if (saleOn > today) throw new ApiError('VALIDATION_ERROR', 'A sale cannot be dated in the future.')
@@ -706,8 +735,17 @@ export async function createSale(
   if (saleOn !== today && !listAllows(principal.permissions, PERMISSION.salesBackdate)) {
     throw ApiError.forbidden(PERMISSION.salesBackdate, await rolesHolding(PERMISSION.salesBackdate))
   }
+}
 
-  return withTransaction(async (client) => {
+async function saleBody(
+  client: import('pg').PoolClient,
+  principal: Principal,
+  input: CreateSaleInput,
+  idempotencyKey: string,
+): Promise<SaleReceipt> {
+  const today = localDay()
+  const saleOn = input.saleOn ?? today
+  {
     // --- the day must belong to an open period ---------------------------
     const period = await client.query<{ status: string; ends_on: Date }>(
       `SELECT status, ends_on FROM accounting_periods
@@ -929,5 +967,437 @@ export async function createSale(
         giftCardId: payment.giftCardId ?? null,
       })),
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reading one receipt in full, and correcting its attribution
+// ---------------------------------------------------------------------------
+
+export type SaleDetailLine = {
+  id: string
+  productId: string
+  name: string
+  sku: string | null
+  quantity: string
+  unitName: string | null
+  baseUnitName: string | null
+  fraction: string
+  quantityBase: string
+  unitPrice: string
+  discount: string
+  lineTotal: string
+}
+
+export type SaleDetailPayment = {
+  id: string
+  method: string
+  amount: string
+  reference: string | null
+  paidOn: string
+}
+
+export type SaleDetailReturn = {
+  id: string
+  returnNo: string
+  amount: string
+  reason: string | null
+  restocked: boolean
+  returnedOn: string
+  createdAt: string
+  staffName: string | null
+}
+
+export type SaleDetail = {
+  id: string
+  receiptNo: string
+  saleOn: string
+  createdAt: string
+  status: string
+  channel: string
+  subtotal: string
+  discount: string
+  lineDiscount: string
+  tax: string
+  taxRate: string
+  taxInclusive: boolean
+  rounding: string
+  total: string
+  staffId: string | null
+  staffName: string | null
+  customerId: string | null
+  customerName: string | null
+  customerPhone: string | null
+  branchName: string
+  terminalName: string | null
+  voidedAt: string | null
+  voidedByName: string | null
+  voidReason: string | null
+  backdated: boolean
+  backdatedByName: string | null
+  backdateReason: string | null
+  lines: SaleDetailLine[]
+  payments: SaleDetailPayment[]
+  returns: SaleDetailReturn[]
+}
+
+type SaleDetailHeaderRow = {
+  id: string
+  receipt_no: string
+  sale_on: string
+  created_at: Date
+  status: string
+  channel: string
+  subtotal: string
+  discount: string
+  line_discount: string
+  tax: string
+  tax_rate: string
+  tax_inclusive: boolean
+  rounding: string
+  total: string
+  staff_id: string | null
+  staff_name: string | null
+  customer_id: string | null
+  customer_name: string | null
+  customer_phone: string | null
+  branch_name: string
+  terminal_name: string | null
+  voided_at: Date | null
+  void_reason: string | null
+  voided_by_name: string | null
+  backdated: boolean
+  backdated_by_name: string | null
+  backdate_reason: string | null
+}
+
+// One receipt's header, read by primary key and scoped to the caller's branch. The
+// own-scope predicate is a bind parameter rather than a filter applied afterwards, so a
+// cashier holding only `sales.view_own` cannot tell an unknown id from a colleague's.
+const SALE_DETAIL_HEADER = `
+  SELECT s.id, s.receipt_no,
+         to_char(s.sale_on, 'YYYY-MM-DD') AS sale_on,
+         s.created_at, s.status, s.channel,
+         s.subtotal::text AS subtotal, s.discount::text AS discount,
+         s.line_discount::text AS line_discount, s.tax::text AS tax,
+         s.tax_rate::text AS tax_rate, s.tax_inclusive, s.rounding::text AS rounding,
+         s.total::text AS total,
+         s.staff_id, st.name AS staff_name,
+         s.customer_id, c.name AS customer_name, c.phone AS customer_phone,
+         b.name AS branch_name, t.name AS terminal_name,
+         s.voided_at, s.void_reason, vb.name AS voided_by_name,
+         (s.backdated_by IS NOT NULL) AS backdated,
+         bb.name AS backdated_by_name, s.backdate_reason
+    FROM sales s
+    JOIN branches b ON b.id = s.branch_id
+    LEFT JOIN staff st ON st.id = s.staff_id
+    LEFT JOIN customers c ON c.id = s.customer_id
+    LEFT JOIN pos_terminals t ON t.id = s.terminal_id
+    LEFT JOIN staff vb ON vb.id = s.voided_by
+    LEFT JOIN staff bb ON bb.id = s.backdated_by
+   WHERE s.id = $1
+     AND s.branch_id = $2
+     AND ($3::uuid IS NULL OR s.staff_id = $3::uuid)`
+
+// Every child read walks an index added for this path (`sale_items_sale_id_idx`,
+// `sale_payments_sale_id_idx`, `sale_returns_sale_idx`), so one receipt costs one row per
+// line and never a scan of the line tables.
+const SALE_DETAIL_LINES = `
+  SELECT si.id, si.product_id, COALESCE(p.name, 'Item') AS name, p.sku,
+         si.quantity::text AS quantity, si.unit_name, si.base_unit_name,
+         si.fraction::text AS fraction, si.quantity_base::text AS quantity_base,
+         si.unit_price::text AS unit_price, si.discount::text AS discount,
+         si.line_total::text AS line_total
+    FROM sale_items si
+    LEFT JOIN products p ON p.id = si.product_id
+   WHERE si.sale_id = $1
+   ORDER BY si.id`
+
+const SALE_DETAIL_PAYMENTS = `
+  SELECT sp.id, sp.method::text AS method, sp.amount::text AS amount, sp.reference,
+         to_char(sp.paid_on, 'YYYY-MM-DD') AS paid_on
+    FROM sale_payments sp
+   WHERE sp.sale_id = $1
+   ORDER BY sp.created_at, sp.id`
+
+const SALE_DETAIL_RETURNS = `
+  SELECT sr.id, sr.return_no, sr.amount::text AS amount, sr.reason, sr.restocked,
+         to_char(sr.returned_on, 'YYYY-MM-DD') AS returned_on,
+         sr.created_at, st.name AS staff_name
+    FROM sale_returns sr
+    LEFT JOIN staff st ON st.id = sr.staff_id
+   WHERE sr.sale_id = $1
+   ORDER BY sr.created_at, sr.id`
+
+/**
+ * One receipt in full: header, lines, tenders, returns and the void trail.
+ *
+ * The dialog reads this rather than reusing the list row because the list deliberately
+ * carries no money detail — a list endpoint that shipped every line of every receipt would
+ * be a second, heavier copy of the same document. Authorization is `salesScope`, the same
+ * rule the list uses: branch-wide for `sales.view`, own rows only for `sales.view_own`.
+ */
+export async function getSale(principal: Principal, saleId: string): Promise<SaleDetail> {
+  const scope = salesScope(principal)
+  if (scope === 'none') {
+    throw ApiError.forbidden('sales.view', await rolesHolding('sales.view'))
+  }
+
+  const header = await query<SaleDetailHeaderRow>(SALE_DETAIL_HEADER, [
+    saleId,
+    principal.branchId,
+    scope === 'own' ? principal.staffId : null,
+  ])
+  const sale = header.rows[0]
+  // Another branch's sale, or another cashier's when the caller only holds `view_own`,
+  // answers exactly like an id that does not exist.
+  if (!sale) throw new ApiError('NOT_FOUND', 'There is no sale with that reference.')
+
+  const [lines, payments, returns] = await Promise.all([
+    query<{
+      id: string
+      product_id: string
+      name: string
+      sku: string | null
+      quantity: string
+      unit_name: string | null
+      base_unit_name: string | null
+      fraction: string
+      quantity_base: string
+      unit_price: string
+      discount: string
+      line_total: string
+    }>(SALE_DETAIL_LINES, [saleId]),
+    query<{ id: string; method: string; amount: string; reference: string | null; paid_on: string }>(
+      SALE_DETAIL_PAYMENTS,
+      [saleId],
+    ),
+    query<{
+      id: string
+      return_no: string
+      amount: string
+      reason: string | null
+      restocked: boolean
+      returned_on: string
+      created_at: Date
+      staff_name: string | null
+    }>(SALE_DETAIL_RETURNS, [saleId]),
+  ])
+
+  return {
+    id: sale.id,
+    receiptNo: sale.receipt_no,
+    saleOn: sale.sale_on,
+    createdAt: sale.created_at.toISOString(),
+    status: sale.status,
+    channel: sale.channel,
+    subtotal: sale.subtotal,
+    discount: sale.discount,
+    lineDiscount: sale.line_discount,
+    tax: sale.tax,
+    taxRate: sale.tax_rate,
+    taxInclusive: sale.tax_inclusive,
+    rounding: sale.rounding,
+    total: sale.total,
+    staffId: sale.staff_id,
+    staffName: sale.staff_name,
+    customerId: sale.customer_id,
+    customerName: sale.customer_name,
+    customerPhone: sale.customer_phone,
+    branchName: sale.branch_name,
+    terminalName: sale.terminal_name,
+    voidedAt: sale.voided_at ? sale.voided_at.toISOString() : null,
+    voidedByName: sale.voided_by_name,
+    voidReason: sale.void_reason,
+    backdated: sale.backdated,
+    backdatedByName: sale.backdated_by_name,
+    backdateReason: sale.backdate_reason,
+    lines: lines.rows.map((row) => ({
+      id: row.id,
+      productId: row.product_id,
+      name: row.name,
+      sku: row.sku,
+      quantity: row.quantity,
+      unitName: row.unit_name,
+      baseUnitName: row.base_unit_name,
+      fraction: row.fraction,
+      quantityBase: row.quantity_base,
+      unitPrice: row.unit_price,
+      discount: row.discount,
+      lineTotal: row.line_total,
+    })),
+    payments: payments.rows.map((row) => ({
+      id: row.id,
+      method: row.method,
+      amount: row.amount,
+      reference: row.reference,
+      paidOn: row.paid_on,
+    })),
+    returns: returns.rows.map((row) => ({
+      id: row.id,
+      returnNo: row.return_no,
+      amount: row.amount,
+      reason: row.reason,
+      restocked: row.restocked,
+      returnedOn: row.returned_on,
+      createdAt: row.created_at.toISOString(),
+      staffName: row.staff_name,
+    })),
+  }
+}
+
+/**
+ * Correct who a posted sale belongs to, and/or which trading day it lands on.
+ *
+ * WHY ONLY THESE TWO FIELDS
+ *   `updateSaleSchema` has no price, line, tender or total, and this function does not
+ *   touch those tables. A posted sale's money is the document the customer holds; reversing
+ *   it is `voidSale` (which leaves the number and every reversal trail) and sending goods
+ *   back is `createSaleReturn`. Letting this path edit a line would be an edit with no
+ *   audit of the difference, no stock movement and no drawer entry — three ways to make the
+ *   book disagree with the shelf.
+ *
+ * WHO MAY DO IT
+ *   `sales.create` — whoever can ring a sale can fix who it was for — plus the same scope
+ *   rule as reading: `sales.view_own` holders may only correct their own receipts. Moving
+ *   the trading day additionally needs `sales.backdate`, because that grant is the shop's
+ *   control over which day's books a sale lands in, and the target day must sit inside an
+ *   open accounting period exactly as a new sale would.
+ *
+ * A VOIDED RECEIPT IS CLOSED
+ *   Its money has already been reversed and the row records who reversed it and why.
+ *   Re-attributing it afterwards would rewrite history that an auditor has already sampled.
+ */
+export async function updateSale(
+  principal: Principal,
+  saleId: string,
+  input: UpdateSaleInput,
+): Promise<SaleDetail> {
+  const scope = salesScope(principal)
+  if (scope === 'none') {
+    throw ApiError.forbidden('sales.view', await rolesHolding('sales.view'))
+  }
+  if (!listAllows(principal.permissions, PERMISSION.salesCreate)) {
+    throw ApiError.forbidden(PERMISSION.salesCreate, await rolesHolding(PERMISSION.salesCreate))
+  }
+
+  await withTransaction(async (client) => {
+    const found = await client.query<{
+      id: string
+      receipt_no: string
+      status: string
+      staff_id: string | null
+      customer_id: string | null
+      sale_on: string
+    }>(
+      `SELECT id, receipt_no, status, staff_id, customer_id,
+              to_char(sale_on, 'YYYY-MM-DD') AS sale_on
+         FROM sales
+        WHERE id = $1 AND branch_id = $2
+        FOR UPDATE`,
+      [saleId, principal.branchId],
+    )
+    const sale = found.rows[0]
+    if (!sale) throw new ApiError('NOT_FOUND', 'There is no sale with that reference.')
+    if (scope === 'own' && sale.staff_id !== principal.staffId) {
+      throw new ApiError('NOT_FOUND', 'There is no sale with that reference.')
+    }
+    if (sale.status === 'voided') {
+      throw new ApiError('CONFLICT', `Receipt ${sale.receipt_no} was voided. A voided receipt cannot be edited.`)
+    }
+
+    const sets: string[] = []
+    const params: unknown[] = [saleId]
+    const changes: Record<string, unknown> = {}
+
+    if (input.customerId !== undefined && input.customerId !== sale.customer_id) {
+      let customerName: string | null = null
+      if (input.customerId) {
+        const customer = await client.query<{ id: string; name: string }>(
+          `SELECT id, name FROM customers WHERE id = $1`,
+          [input.customerId],
+        )
+        if (customer.rowCount === 0) {
+          throw new ApiError('VALIDATION_ERROR', 'That customer is not in the register.', {
+            details: { field: 'customerId' },
+          })
+        }
+        customerName = customer.rows[0].name
+      }
+      params.push(input.customerId)
+      sets.push(`customer_id = $${params.length}`)
+      changes.customer = {
+        from: sale.customer_id,
+        to: input.customerId,
+        to_name: customerName,
+      }
+    }
+
+    if (input.saleOn !== undefined && input.saleOn !== sale.sale_on) {
+      const today = localDay()
+      if (input.saleOn > today) {
+        throw new ApiError('VALIDATION_ERROR', 'A sale cannot be dated in the future.')
+      }
+      if (!listAllows(principal.permissions, PERMISSION.salesBackdate)) {
+        throw ApiError.forbidden(PERMISSION.salesBackdate, await rolesHolding(PERMISSION.salesBackdate))
+      }
+
+      // The new day must be inside an open period, worded exactly like the sale path:
+      // moving a document into a closed book is the same defect whether it was rung there
+      // or moved there afterwards.
+      const period = await client.query<{ status: string; ends_on: Date }>(
+        `SELECT status, ends_on FROM accounting_periods
+          WHERE (branch_id = $1 OR branch_id IS NULL)
+            AND $2::date >= starts_on AND $2::date <= ends_on
+          ORDER BY branch_id NULLS LAST`,
+        [principal.branchId, input.saleOn],
+      )
+      if (period.rowCount === 0) {
+        throw new ApiError('VALIDATION_ERROR', 'No accounting period covers that date. Open it first.')
+      }
+      if (period.rows[0].status !== 'open') {
+        throw ApiError.periodClosed(localDay(period.rows[0].ends_on))
+      }
+
+      // A receipt dated on today is not backdated, so the stamp clears; any other day
+      // keeps the name and the reason on the row, because a moved trading day with no
+      // explanation is indistinguishable from a posting mistake.
+      const stillBackdated = input.saleOn !== today
+      const reason = stillBackdated ? (input.backdateReason?.trim() ?? '') : null
+      if (stillBackdated && (!reason || reason.length < 3)) {
+        throw new ApiError('VALIDATION_ERROR', 'Say why this receipt is dated a different day.', {
+          details: { field: 'backdateReason' },
+        })
+      }
+
+      params.push(input.saleOn)
+      const dayParam = params.length
+      params.push(stillBackdated ? principal.staffId : null)
+      const byParam = params.length
+      params.push(reason)
+      const reasonParam = params.length
+      sets.push(
+        `sale_on = $${dayParam}::date`,
+        `backdated_by = $${byParam}`,
+        `backdate_reason = $${reasonParam}`,
+      )
+      changes.sale_on = { from: sale.sale_on, to: input.saleOn, reason }
+    }
+
+    // Nothing actually differed (the form sent the same values): no write, no audit row.
+    if (sets.length === 0) return
+
+    await client.query(`UPDATE sales SET ${sets.join(', ')} WHERE id = $1`, params)
+
+    // Attribution is a fact an auditor may need to trace back to a person, so the change
+    // carries the before and after values in the same transaction as the row itself.
+    await auditIn(client, {
+      staffId: principal.staffId,
+      action: 'sale.updated',
+      target: `sale:${sale.id}`,
+      metadata: { receipt_no: sale.receipt_no, changes },
+    })
   })
+
+  return getSale(principal, saleId)
 }

@@ -3,10 +3,8 @@
 import * as React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { ChevronsUpDownIcon, CheckIcon, CircleUserIcon, LogOutIcon, CreditCardIcon } from "lucide-react";
+import { ChevronsUpDownIcon, CheckIcon, CircleUserIcon, LogOutIcon } from "lucide-react";
 import { isActivePath, navigation, type NavItem } from "@/config/navigation";
-import { branchesStore } from "@/lib/data/collections";
-import { useCollection } from "@/lib/data/store";
 import { SidebarSearch, SidebarSearchResults } from "@/components/layout/sidebar-search";
 import {
   Sidebar,
@@ -31,13 +29,20 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { toast } from "sonner";
+import { getCurrentPrincipal, signOut, TillError, type CurrentPrincipal } from "@/lib/pos/api";
+import { redirectToSignIn } from "@/lib/api/session-redirect";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ChevronRightIcon } from "lucide-react";
 
 function BranchSwitcher() {
   const [current, setCurrent] = React.useState("all");
-  // Store-backed so a warehouse created on the Warehouses screen lands here.
-  const branches = useCollection(branchesStore);
+  // The branch list comes from the session's grants, and there is no `/api/v1/branches`
+  // endpoint yet — the demo's seeded store was deleted with the rest of the mock data. An
+  // empty list is the honest rendering: "All my branches" is true, and a fake warehouse
+  // named in a switcher is not. Build `GET /api/v1/branches` (branches table exists) and
+  // read it here.
+  const branches: { id: string; name: string }[] = [];
   const currentLabel = current === "all" ? "All my branches" : branches.find((b) => b.id === current)?.name ?? "All my branches";
 
   return (
@@ -161,6 +166,60 @@ export function AppSidebar() {
   const setQuery = (next: string) => setSearch({ path: pathname, query: next });
   const searching = query.trim().length > 0;
 
+  // Who is signed in cannot be baked into this shell — under cacheComponents the chrome renders without a
+  // session to read — so it arrives from GET /api/v1/auth/me, which is also the honest answer to "was my
+  // session revoked since I signed in?". Until it answers, no name is printed. The previous version of
+  // this footer showed "Demo Owner" and "owner@example.com" to every member of staff, a made-up person
+  // sitting in the chrome of a real till.
+  const [user, setUser] = React.useState<CurrentPrincipal | null | undefined>(undefined);
+  const [signingOut, setSigningOut] = React.useState(false);
+
+  React.useEffect(() => {
+    const controller = new AbortController();
+    getCurrentPrincipal({ signal: controller.signal })
+      .then(setUser)
+      .catch((error: unknown) => {
+        setUser(null);
+        // The shell is the one component on every back-office page that asks the server who this is,
+        // so it is also the one that can notice the answer was "nobody" on a page that fetches nothing
+        // else — a dashboard of static tiles would otherwise sit there with an anonymous footer and no
+        // redirect, because the transport never got called. An aborted request (a fast unmount) is a
+        // DOMException rather than a TillError, so it cannot trigger this.
+        if (error instanceof TillError && error.isUnauthenticated) redirectToSignIn();
+      });
+    return () => controller.abort();
+  }, []);
+
+  async function handleSignOut() {
+    setSigningOut(true);
+    try {
+      await signOut();
+      // A whole navigation, not a route change. The cookie is gone, and every menu, branch label and
+      // cached page in this tree was built for the person who just left.
+      window.location.replace("/sign-in?reason=signed-out");
+    } catch {
+      // Say it instead of bouncing: /sign-in redirects a still-signed-in browser straight back here, which
+      // is exactly how this button came to look like it did nothing.
+      toast.error("Could not sign out. Check the connection and try again.");
+      setSigningOut(false);
+    }
+  }
+
+  // No email is shown, because /auth/me carries a name and a role and nothing else. An address here would
+  // be the same kind of invention as the "Demo Owner" this replaces.
+  const who = {
+    name: user ? user.name : user === null ? "Not signed in" : "…",
+    role: user ? user.role.name : "",
+    initials: user
+      ? user.name
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((part) => part.slice(0, 1).toUpperCase())
+          .join("")
+      : "…",
+  };
+
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -199,22 +258,26 @@ export function AppSidebar() {
                 }
               >
                 <Avatar className="size-8">
-                  <AvatarFallback className="bg-primary/10 text-[11px] font-semibold text-primary">DO</AvatarFallback>
+                  <AvatarFallback className="bg-primary/10 text-[11px] font-semibold text-primary">
+                    {who.initials}
+                  </AvatarFallback>
                 </Avatar>
                 <div className="grid flex-1 text-left text-sm leading-tight">
-                  <span className="truncate font-semibold">Demo Owner</span>
-                  <span className="truncate text-xs">owner@example.com</span>
+                  <span className="truncate font-semibold">{who.name}</span>
+                  <span className="truncate text-xs">{who.role}</span>
                 </div>
                 <ChevronsUpDownIcon className="ml-auto size-4" />
               </DropdownMenuTrigger>
               <DropdownMenuContent side="top" align="start" className="w-56">
                 <DropdownMenuLabel className="flex items-center gap-2 p-2">
                   <Avatar className="size-8">
-                    <AvatarFallback className="bg-primary/10 text-[11px] font-semibold text-primary">DO</AvatarFallback>
+                    <AvatarFallback className="bg-primary/10 text-[11px] font-semibold text-primary">
+                      {who.initials}
+                    </AvatarFallback>
                   </Avatar>
                   <div className="grid flex-1 text-left text-sm leading-tight">
-                    <span className="truncate font-semibold">Demo Owner</span>
-                    <span className="truncate text-xs text-muted-foreground">owner@example.com</span>
+                    <span className="truncate font-semibold">{who.name}</span>
+                    <span className="truncate text-xs text-muted-foreground">{who.role}</span>
                   </div>
                 </DropdownMenuLabel>
                 <DropdownMenuSeparator />
@@ -222,14 +285,10 @@ export function AppSidebar() {
                   <CircleUserIcon />
                   Account
                 </DropdownMenuItem>
-                <DropdownMenuItem render={<Link href="/profile" />}>
-                  <CreditCardIcon />
-                  Billing
-                </DropdownMenuItem>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem render={<Link href="/sign-in" />}>
+                <DropdownMenuItem disabled={signingOut} onClick={handleSignOut}>
                   <LogOutIcon />
-                  Sign out
+                  {signingOut ? "Signing out…" : "Sign out"}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

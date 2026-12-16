@@ -24,9 +24,17 @@ export const POST = publicRoute({ body: signInSchema }, async ({ body, request, 
     email: body.email,
     password: body.password,
     meta: { ip, userAgent: request.headers.get('user-agent') ?? undefined },
+    remember: body.remember,
   })
 
-  await setSessionCookie(outcome.token)
+  // The cookie's life is taken from the row that was just written, so the two
+  // cannot drift: a "remember me" session sets a 30-day cookie because its row
+  // expires in 30 days, not because the form asked for one.
+  const maxAgeSeconds = Math.max(
+    60,
+    Math.floor((outcome.absoluteExpiresAt.getTime() - Date.now()) / 1000),
+  )
+  await setSessionCookie(outcome.token, maxAgeSeconds)
 
   return {
     data: {

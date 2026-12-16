@@ -118,8 +118,20 @@ const SALES_ALL = [
   'sales.returns.create',
 ]
 const INVENTORY_ALL = ['inventory.view', 'inventory.adjust', 'inventory.approve', 'inventory.backdate']
-const PURCHASING_ALL = ['purchasing.view', 'purchasing.receive', 'purchasing.pay']
-const REPORTS_ALL = ['reports.sales', 'reports.inventory', 'reports.finance']
+const PURCHASING_ALL = [
+  'purchasing.view',
+  'purchasing.manage',
+  'purchasing.receive',
+  'purchasing.pay',
+  'purchasing.backdate',
+]
+const REPORTS_ALL = [
+  'reports.sales',
+  'reports.inventory',
+  'reports.finance',
+  'reports.purchasing',
+  'reports.staff',
+]
 
 const ROLES = [
   {
@@ -289,6 +301,15 @@ async function main() {
        RETURNING id`,
     )
     const vatId = vat.rows[0]?.id ?? (await client.query('SELECT id FROM vat_types ORDER BY created_at LIMIT 1')).rows[0].id
+
+    // The shelf price channel. Migration 0009 inserts it, but a truncate-and-reseed wipes
+    // business tables wholesale — and every product form needs a default channel to put its
+    // price in, so the row is re-ensured here exactly as the migration seeds it.
+    await client.query(
+      `INSERT INTO price_channels (code, name, is_default, status)
+       SELECT 'RETAIL', 'Retail shelf', true, 'active'
+       WHERE NOT EXISTS (SELECT 1 FROM price_channels WHERE code = 'RETAIL')`,
+    )
 
     const units = {}
     for (const [name, abbreviation, isBase, fraction] of [

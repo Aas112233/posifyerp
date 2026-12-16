@@ -1,37 +1,26 @@
-"use client";
+import Link from "next/link";
 
-import { PageHeader } from "@/components/layout/page-header";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatCurrency } from "@/lib/utils";
+import { ModulePending } from "@/components/shared/module-pending";
 
-const rows = [
-  { label: "Total sales", value: 3705.51, bold: false },
-  { label: "Cost of sales", value: -2458.69, bold: false },
-  { label: "Gross profit", value: 1246.82, bold: true },
-  { label: "Operating expenses", value: -6.05, bold: false },
-  { label: "Other income less other expenses", value: -1777.99, bold: false },
-  { label: "Net profit", value: -537.22, bold: true, negative: true },
-];
-
+// The fiction is gone. What replaces it is the honest state plus the door that actually works: this
+// statement's numbers are already computed from real rows by the `profit-loss` report, so the
+// operator is sent there rather than shown a card of made-up totals, and the screen does not claim
+// the backend is missing when it is not.
 export default function Page() {
   return (
-    <div className="flex flex-col gap-4">
-      <PageHeader title="Profit & Loss" description="From the 1st to today, for the branches shown." />
-      <Card className="gap-0 max-w-2xl py-0">
-        <CardHeader className="border-b py-4">
-          <CardTitle className="text-base">This month so far</CardTitle>
-        </CardHeader>
-        <CardContent className="divide-y">
-          {rows.map((r) => (
-            <div key={r.label} className={`flex items-center justify-between py-3 ${r.bold ? "font-semibold" : ""}`}>
-              <span className={r.bold ? "" : "text-muted-foreground"}>{r.label}</span>
-              <span className={`tabular-nums ${r.negative ? "text-red-600 dark:text-red-400" : ""}`}>
-                {formatCurrency(r.value)}
-              </span>
-            </div>
-          ))}
-        </CardContent>
-      </Card>
+    <div className="flex flex-col gap-3">
+      <ModulePending
+        title="Profit & Loss"
+        description="Income, cost of goods and expenses over a period."
+        stage="rebuilding"
+        needs="the numbers on this statement already exist behind /reports/profit-loss — running on the real sales, sale_items and expense tables. What is missing here is a statement-shaped presentation of them, on its own period picker."
+      />
+      <Link
+        href="/reports/profit-loss"
+        className="w-fit text-sm font-medium underline underline-offset-4 hover:text-foreground text-muted-foreground"
+      >
+        Open the live Profit & Loss report instead →
+      </Link>
     </div>
   );
 }

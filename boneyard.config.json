@@ -1,0 +1,24 @@
+{
+  "breakpoints": [640, 1024, 1440],
+  "out": "./src/bones",
+  "wait": 2500,
+  "color": "#e4e9f1",
+  "darkColor": "#18202c",
+  "animate": "shimmer",
+  "shimmerColor": "#f2f5fa",
+  "darkShimmerColor": "#223044",
+  "speed": "1.8s",
+  "shimmerAngle": 110,
+  "transition": 200,
+  "select": "viewport",
+  "routes": [
+    "/accounting/accounts",
+    "/accounting/periods",
+    "/accounting/vat",
+    "/inventory/warehouses",
+    "/products/brands",
+    "/products/categories",
+    "/products/price-channels",
+    "/products/units"
+  ]
+}

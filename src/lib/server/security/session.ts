@@ -29,6 +29,7 @@ import 'server-only'
 //   contains an attacker who is actively using the credential.
 
 import { cookies } from 'next/headers'
+import type { PoolClient } from 'pg'
 import { queryOne, query, withTransaction } from '../db/pool'
 import { randomToken, sha256hex } from './tokens'
 import { getEnv } from '../env'
@@ -105,27 +106,38 @@ export async function createSession(input: {
   staffId: string
   branchId: string
   meta?: SessionMeta
-}): Promise<{ token: string; sessionId: string; expiresAt: Date }> {
+  /**
+   * Overrides the absolute deadline for this session only. "Remember me" is the
+   * only caller, and it passes a server-side constant. The idle deadline is NOT
+   * extended with it: a remembered machine still locks after the idle window.
+   */
+  absoluteHours?: number
+}): Promise<{ token: string; sessionId: string; expiresAt: Date; absoluteExpiresAt: Date }> {
   const { POSIFY_SESSION_IDLE_MINUTES, POSIFY_SESSION_ABSOLUTE_HOURS } = getEnv()
   const token = randomToken(32)
   const tokenHash = sha256hex(token)
 
-  const row = await queryOne<{ id: string; expires_at: Date }>(
+  const row = await queryOne<{ id: string; expires_at: Date; absolute_expires_at: Date }>(
     `INSERT INTO app_sessions (staff_id, branch_id, token_hash, expires_at, absolute_expires_at, ip, user_agent)
      VALUES ($1, $2, $3, now() + make_interval(mins => $4), now() + make_interval(hours => $5), $6::inet, $7)
-     RETURNING id, expires_at`,
+     RETURNING id, expires_at, absolute_expires_at`,
     [
       input.staffId,
       input.branchId,
       tokenHash,
       POSIFY_SESSION_IDLE_MINUTES,
-      POSIFY_SESSION_ABSOLUTE_HOURS,
+      input.absoluteHours ?? POSIFY_SESSION_ABSOLUTE_HOURS,
       normaliseIp(input.meta?.ip),
       truncate(input.meta?.userAgent, 512),
     ],
   )
   if (!row) throw new ApiError('INTERNAL', 'The session could not be created.')
-  return { token, sessionId: row.id, expiresAt: row.expires_at }
+  return {
+    token,
+    sessionId: row.id,
+    expiresAt: row.expires_at,
+    absoluteExpiresAt: row.absolute_expires_at,
+  }
 }
 
 /**
@@ -301,6 +313,32 @@ export async function revokeAllForStaff(staffId: string, reason: RevocationReaso
   return result.rowCount ?? 0
 }
 
+/**
+ * The same revocation, on a caller's transaction.
+ *
+ * `revokeAllForStaff` takes its own connection from the pool, so calling it in the middle of a
+ * transaction that is changing the credential would revoke on a second connection that can commit
+ * before the credential does — a window in which a session that should have ended is still live
+ * against a password that has already moved. A write that ends a credential and a write that ends
+ * the sessions holding it are one decision, so they commit together.
+ *
+ * `services/auth.ts` writes this statement inline for the same reason. Naming it here is what stops
+ * the SQL and its comment from having three copies to keep in step.
+ */
+export async function revokeAllForStaffIn(
+  client: PoolClient,
+  staffId: string,
+  reason: RevocationReason,
+): Promise<number> {
+  const result = await client.query(
+    `UPDATE app_sessions
+        SET revoked_at = now(), revoked_reason = $2
+      WHERE staff_id = $1 AND revoked_at IS NULL`,
+    [staffId, reason],
+  )
+  return result.rowCount ?? 0
+}
+
 export type RevocationReason =
   | 'signed_out'
   | 'password_changed'
@@ -349,12 +387,18 @@ function cookieBase() {
   }
 }
 
-export async function setSessionCookie(token: string): Promise<void> {
+/**
+ * Sets the session cookie. `maxAgeSeconds` must be the row's own absolute
+ * deadline, not a constant: a cookie that outlives its row is a browser holding
+ * a credential the server has already forgotten, and one that dies early signs a
+ * "remembered" user out mid-shift.
+ */
+export async function setSessionCookie(token: string, maxAgeSeconds?: number): Promise<void> {
   const store = await cookies()
   const { POSIFY_SESSION_ABSOLUTE_HOURS } = getEnv()
   store.set(SESSION_COOKIE, token, {
     ...cookieBase(),
-    maxAge: POSIFY_SESSION_ABSOLUTE_HOURS * 60 * 60,
+    maxAge: maxAgeSeconds ?? POSIFY_SESSION_ABSOLUTE_HOURS * 60 * 60,
   })
 }
 

@@ -1,33 +1,26 @@
-import { PageHeader } from "@/components/layout/page-header";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
+import Link from "next/link";
 
-const rows = [
-  { label: "Salaries", value: 5849.35, total: 5855.4 },
-  { label: "Rent", value: 0, total: 5855.4 },
-  { label: "Utilities", value: 6.05, total: 5855.4 },
-];
+import { ModulePending } from "@/components/shared/module-pending";
 
+// The fiction is gone. What replaces it is the honest state plus the door that actually works: this
+// statement's numbers are already computed from real rows by the `expenses-by-category` report, so the
+// operator is sent there rather than shown a card of made-up totals, and the screen does not claim
+// the backend is missing when it is not.
 export default function Page() {
   return (
-    <div className="flex flex-col gap-4">
-      <PageHeader title="Expenses by Category" description="Where operating money went this month." />
-      <div className="grid max-w-3xl gap-3 md:grid-cols-2">
-        {rows.map((r) => (
-          <Card key={r.label} className="gap-2">
-            <CardHeader className="space-y-0 pb-0">
-              <CardTitle className="flex items-center justify-between text-sm font-medium">
-                {r.label}
-                <span className="text-base tabular-nums">{r.value.toLocaleString()}</span>
-              </CardTitle>
-              <CardDescription className="text-xs">{Math.round((r.value / r.total) * 100)}% of expenses</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Progress value={(r.value / r.total) * 100} className="h-2" />
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+    <div className="flex flex-col gap-3">
+      <ModulePending
+        title="Expenses Statement"
+        description="What was spent, grouped by category, over a period."
+        stage="rebuilding"
+        needs="the figures are live behind /reports/expenses-by-category. A statement page should present the same read for a fiscal period rather than re-adding expenses in the browser."
+      />
+      <Link
+        href="/reports/expenses-by-category"
+        className="w-fit text-sm font-medium underline underline-offset-4 hover:text-foreground text-muted-foreground"
+      >
+        Open the live Expenses by Category report instead →
+      </Link>
     </div>
   );
 }

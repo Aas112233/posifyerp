@@ -7,9 +7,36 @@
 
 import * as React from "react";
 import { cn, formatCurrency } from "@/lib/utils";
-import { isThermal } from "@/lib/data/printing";
-import { defaultTerminal, printFlagsOf } from "@/lib/data/pos";
 import type { PosPrintFlags, PrintDocument } from "@/types";
+/**
+ * Which layout a paper size gets. A pure function of the format name: the till used to answer
+ * this from a client-side terminal row, so a reprint of yesterday's receipt could change
+ * layout because somebody edited a till this morning. The document carries its own `format`;
+ * that is the only input.
+ */
+function isThermal(format: PrintDocument["format"]): boolean {
+  return format === "thermal-80" || format === "thermal-58";
+}
+
+/**
+ * The switches a document issued before tills had per-counter print settings falls back to.
+ *
+ * Deliberately NOT "the current till's settings": a document that already left the counter
+ * must not change shape because a setting moved today. The plain variant - name, address,
+ * lines and totals, no logo, no TIN block, no barcode - is the conservative reading of an old
+ * paper, and it is a constant so it cannot drift with a screen.
+ *
+ * TODO(backend): once the print DTO carries `printFlags` for every document kind, this
+ * fallback is dead code and goes with it.
+ */
+const LEGACY_PRINT_FLAGS: PosPrintFlags = {
+  logo: false,
+  tin: false,
+  taxLines: true,
+  sku: false,
+  cashier: false,
+  barcode: false,
+};
 
 const money = (value: number) => formatCurrency(value);
 
@@ -48,7 +75,7 @@ export function Printable({ doc }: { doc: PrintDocument }) {
   // created before tills each had their own switches fall back to the live default
   // till, so an old receipt still prints rather than breaking.
   const flags: PosPrintFlags =
-    doc.printFlags ?? printFlagsOf(defaultTerminal());
+    doc.printFlags ?? LEGACY_PRINT_FLAGS;
   const thermal = isThermal(doc.format);
   const stamp = new Date(doc.at);
   const dateTime = `${stamp.toLocaleDateString()} ${stamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
@@ -118,7 +145,7 @@ export function Printable({ doc }: { doc: PrintDocument }) {
         {doc.change > 0 && <Line label="Change" value={money(doc.change)} />}
 
         {flags.barcode && <Barcode value={doc.number} />}
-        <div className="mt-2 text-center">{doc.headerText ?? defaultTerminal().header}</div>
+        <div className="mt-2 text-center">{doc.headerText ?? ""}</div>
         {doc.returnPolicyText && <div className="mt-1 text-[10px]">{doc.returnPolicyText}</div>}
         <div className="mt-1 text-center text-[10px]">{doc.footer}</div>
         {doc.printCount > 0 && (

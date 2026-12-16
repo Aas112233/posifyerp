@@ -19,7 +19,7 @@ import { Pagination } from "@/components/shared/pagination";
 import { Panel, PanelBody, PanelHeader } from "@/components/shared/panel";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCaption, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { formatValue } from "@/components/reports/format-value";
+import { formatValue, valueAsNumber } from "@/components/reports/format-value";
 import type { ReportColumn, ReportRow } from "@/lib/reports/types";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +36,7 @@ export function ReportTable({
 }: {
   columns: ReportColumn[];
   rows: ReportRow[];
-  totals: Record<string, number>;
+  totals: Record<string, string>;
   progressBar?: string;
   note?: string;
 }) {
@@ -45,12 +45,20 @@ export function ReportTable({
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(25);
 
+  // Sorting compares figures rather than adding them, which is the one place a report's decimal
+  // strings may be parsed. A blank measure — a margin over no sales — sorts last in both
+  // directions instead of taking its place among the small numbers, because "we do not know" is
+  // not a quantity and the operator would read it as one.
   const sorted = React.useMemo(() => {
     if (!sort) return rows;
     const dir = sort.dir === "asc" ? 1 : -1;
     return [...rows].sort((a, b) => {
       if (sort.key === "__dimension") return a.dimension.localeCompare(b.dimension) * dir;
-      return ((a.values[sort.key] ?? 0) - (b.values[sort.key] ?? 0)) * dir;
+      const left = valueAsNumber(a.values[sort.key]);
+      const right = valueAsNumber(b.values[sort.key]);
+      if (left === null) return right === null ? 0 : 1;
+      if (right === null) return -1;
+      return (left - right) * dir;
     });
   }, [rows, sort]);
 
@@ -60,9 +68,10 @@ export function ReportTable({
   const current = Math.min(page, pageCount);
   const visible = sorted.slice((current - 1) * pageSize, current * pageSize);
 
+  // The bar is geometry, not a figure: it is scaled against the largest value in the column.
   const barMax = React.useMemo(() => {
     if (!progressBar) return 0;
-    return sorted.reduce((max, row) => Math.max(max, Math.abs(row.values[progressBar] ?? 0)), 0);
+    return sorted.reduce((max, row) => Math.max(max, Math.abs(valueAsNumber(row.values[progressBar]) ?? 0)), 0);
   }, [sorted, progressBar]);
 
   const toggleSort = (key: string) => {
@@ -166,9 +175,9 @@ export function ReportTable({
                   {visible.map((row) => (
                     <TableRow key={row.id} className="border-b border-border/50 last:border-b-0">
                       {columns.map((column) => {
-                        const value = column.isDimension ? row.dimension : (row.values[column.key] ?? 0);
-                        const showBar =
-                          !column.isDimension && progressBar === column.key && barMax > 0 && Number(value) > 0;
+                        const value = column.isDimension ? row.dimension : (row.values[column.key] ?? "");
+                        const numeric = valueAsNumber(value);
+                        const showBar = !column.isDimension && progressBar === column.key && barMax > 0 && (numeric ?? 0) > 0;
                         return (
                           <TableCell
                             key={column.key}
@@ -184,12 +193,12 @@ export function ReportTable({
                               </span>
                             ) : (
                               <div className={cn("flex flex-col items-end", column.align !== "right" && "items-start")}>
-                                <span>{formatValue(Number(value), column.format, column.decimals)}</span>
+                                <span>{formatValue(value, column.format, column.decimals)}</span>
                                 {showBar ? (
                                   <span
                                     aria-hidden
                                     className="mt-1 h-1 rounded-full bg-primary/60"
-                                    style={{ width: `${Math.max(2, (Number(value) / barMax) * 100)}%` }}
+                                    style={{ width: `${Math.max(2, ((numeric ?? 0) / barMax) * 100)}%` }}
                                   />
                                 ) : null}
                               </div>
@@ -214,7 +223,7 @@ export function ReportTable({
                           ? `Total · ${rows.length.toLocaleString("en-US")} rows`
                           : column.format === "text"
                             ? ""
-                            : formatValue(totals[column.key] ?? 0, column.format, column.decimals)}
+                            : formatValue(totals[column.key] ?? "", column.format, column.decimals)}
                       </TableCell>
                     ))}
                   </TableRow>

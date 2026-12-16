@@ -6,16 +6,20 @@ import { usePathname } from "next/navigation";
 import {
   BellIcon,
   SearchIcon,
-  TriangleAlertIcon,
-  PackageIcon,
   SettingsIcon,
-  CircleCheckIcon,
-  InfoIcon,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { ThemeToggle } from "@/components/layout/theme-toggle";
+// The palette is the heaviest thing in the header: `cmdk` plus every navigation destination, none of
+// it needed until the search button or ⌘K is used. It is therefore mounted only while open, so the
+// initial render and hydration of the header skip the whole dialog tree.
+//
+// NOT `next/dynamic`: tried, and it broke. Code-splitting this component puts a second copy of `cmdk`
+// in the lazy chunk, so `Command`'s store context and the `CommandInput` that reads it end up in
+// different module instances and the first ⌘K throws `Cannot read properties of undefined
+// (reading 'subscribe')` — which unmounts the entire client tree, i.e. the blank screen.
 import { CommandMenu } from "@/components/layout/command-menu";
 import { navigation } from "@/config/navigation";
 import {
@@ -26,15 +30,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { notifications } from "@/lib/data/mock";
 import { cn } from "@/lib/utils";
-
-const kindIcon = {
-  approval: TriangleAlertIcon,
-  stock: PackageIcon,
-  system: InfoIcon,
-  sale: CircleCheckIcon,
-} as const;
 
 const flatItems: { title: string; group: string; href: string }[] = [];
 for (const group of navigation) {
@@ -61,7 +57,24 @@ export function SiteHeader() {
   const pathname = usePathname();
   const [cmdOpen, setCmdOpen] = React.useState(false);
   const crumb = usePageCrumb(pathname);
-  const unread = notifications.filter((n) => !n.read).length;
+
+  // ⌘K / Ctrl+K used to be owned by CommandMenu, which is now lazy — a shortcut that lives in a
+  // chunk that has not loaded yet is a shortcut that does not work.
+  React.useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault();
+        setCmdOpen((open) => !open);
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // The notifications table exists but no endpoint serves it yet; the demo seeded this bell
+  // with invented alerts. An empty tray is the honest rendering until `GET /api/v1/notifications`
+  // lands — a badge that counts nothing is how alerts stop being believed.
+  const unread = 0;
 
   return (
     <header className="sticky top-0 z-20 flex w-full shrink-0 flex-col border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
@@ -109,18 +122,7 @@ export function SiteHeader() {
                 )}
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
-              {notifications.slice(0, 5).map((n) => {
-                const Icon = kindIcon[n.kind];
-                return (
-                  <DropdownMenuItem key={n.id} className="flex flex-col items-start gap-0.5 py-2">
-                    <span className="flex w-full items-center gap-2">
-                      <Icon className={cn("size-4 shrink-0", n.read ? "text-muted-foreground" : "text-primary")} />
-                      <span className={cn("text-sm", n.read ? "text-muted-foreground" : "font-medium")}>{n.title}</span>
-                    </span>
-                    <span className="line-clamp-1 pl-6 text-xs text-muted-foreground">{n.body}</span>
-                  </DropdownMenuItem>
-                );
-              })}
+              <p className="px-3 py-6 text-center text-sm text-muted-foreground">No notifications yet.</p>
               <DropdownMenuSeparator />
               <DropdownMenuItem render={<Link href="/notifications" />}>
                 <SettingsIcon />
@@ -137,7 +139,7 @@ export function SiteHeader() {
         </div>
       </div>
 
-      <CommandMenu open={cmdOpen} setOpen={setCmdOpen} />
+      {cmdOpen && <CommandMenu open={cmdOpen} setOpen={setCmdOpen} />}
     </header>
   );
 }

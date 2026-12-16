@@ -14,9 +14,10 @@
 //   total the browser computed is a suggestion; the server's receipt is the document.
 //
 // WHAT IS STILL LOCAL, AND WHY
-//   The operator's PIN session (`pos-session`) and the cart itself. The cart is the cashier's
-//   working state, not a record: it disappears with the sale, or with the tab, and it never
-//   claims to be a sale.
+//   The cart itself, and this browser's memory of who opened the counter. The cart is the
+//   cashier's working state, not a record: it disappears with the sale, or with the tab, and it
+//   never claims to be a sale. The operator record is re-proven against `/auth/me` on every
+//   reload — the credential is the cookie the PIN sign-in minted, not this storage.
 //
 // WHAT IS DELIBERATELY NOT HERE
 //   Shift open/close, cash in/out, held carts, the customer and receipt reprinting are all server
@@ -66,8 +67,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { PosLoginPanel } from "@/components/pos/pos-login-panel";
-import { lockPos, usePosSession } from "@/lib/data/pos-session";
+import { useCounterSession } from "@/lib/pos/session";
 import { listCashMovements, printReceipt, type CashMovement, type HeldCart } from "@/lib/pos/api";
+import { printReceiptPaper } from "@/lib/print-receipt";
 import {
   CashMoveDialog,
   CustomerDialog,
@@ -76,7 +78,7 @@ import {
   ShiftOpenDialog,
   parkCurrentCart,
 } from "@/components/pos/pos-till-ops";
-import { discountCeiling, posTotals, type PosTotals } from "@/lib/data/pos";
+import { discountCeiling, posTotals, type PosTotals } from "@/lib/pos/cart";
 import {
   createSale,
   getTillContext,
@@ -147,55 +149,6 @@ function toTillError(error: unknown): TillError {
   });
 }
 
-function esc(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-}
-
-/**
- * The printed page, from the server's receipt payload.
- *
- * Markup is escaped line by line: a product called "3m <cable>" is ordinary data here and must not
- * become a tag inside a document this counter hands to the browser's print path.
- */
-function receiptHtml(paper: Awaited<ReturnType<typeof printReceipt>>): string {
-  const rows = paper.lines
-    .map(
-      (line) =>
-        `<tr><td>${esc(line.name)}${paper.layout.showItemCode && line.sku ? ` <span class=sku>${esc(line.sku)}</span>` : ""}</td>` +
-        `<td class=r>${esc(line.quantity)} × ${esc(line.unitPrice)}</td><td class=r>${esc(line.lineTotal)}</td></tr>`,
-    )
-    .join("");
-  const paid = paper.payments
-    .map((payment) => `<div class=row><span>${esc(payment.method)}</span><span class=r>${esc(payment.amount)}</span></div>`)
-    .join("");
-  const tax = paper.layout.showTaxLines
-    ? `<div class=row><span>Tax ${esc(paper.totals.taxRate)}%</span><span class=r>${esc(paper.totals.tax)}</span></div>`
-    : "";
-  return (
-    "<!doctype html><html><head><meta charset=utf-8><title>" + esc(paper.receiptNo) + "</title>" +
-    "<style>body{font:12px/1.45 ui-monospace,monospace;width:" +
-    (paper.layout.paperFormat === "receipt_58" ? "58mm" : "80mm") +
-    ";margin:0 auto}h1{font-size:14px;margin:0 0 2px;text-align:center}" +
-    ".row{display:flex;justify-content:space-between}table{width:100%;border-collapse:collapse}" +
-    "td{padding:1px 0;vertical-align:top}.r{text-align:right;white-space:nowrap}" +
-    ".sku{opacity:.6;font-size:10px}hr{border:0;border-top:1px dashed #999;margin:6px 0}" +
-    ".void{font-weight:700;text-align:center;letter-spacing:1px}</style></head><body>" +
-    (paper.layout.headerText ? `<div style="text-align:center">${esc(paper.layout.headerText)}</div>` : "") +
-    `<h1>${esc(paper.branch.name)}</h1>` +
-    (paper.branch.city ? `<div style="text-align:center">${esc(paper.branch.city)}</div>` : "") +
-    `<div class=row><span>${esc(paper.receiptNo)}</span><span>${esc(paper.saleOn)}</span></div>` +
-    (paper.layout.showCashier && paper.cashier ? `<div>By ${esc(paper.cashier)}${paper.terminal ? ` · ${esc(paper.terminal)}` : ""}</div>` : "") +
-    (paper.customer.name ? `<div>${esc(paper.customer.name)}</div>` : "") +
-    "<hr><table>" + rows + "</table><hr>" +
-    `<div class=row><span>Total</span><span class=r><b>${esc(paper.totals.total)}</b></span></div>` +
-    paid + tax +
-    (paper.voided ? "<hr><div class=void>*** VOIDED ***</div>" : "") +
-    (paper.layout.returnPolicy ? `<div style="margin-top:6px">${esc(paper.layout.returnPolicy)}</div>` : "") +
-    (paper.layout.footerText ? `<div style="margin-top:6px;text-align:center">${esc(paper.layout.footerText)}</div>` : "") +
-    "</body></html>"
-  );
-}
-
 /** One key per intended sale. Minted when the cart is started, never per attempt. */
 function newSaleKey(): string {
   return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
@@ -204,9 +157,10 @@ function newSaleKey(): string {
 }
 
 export function PosScreen() {
-  // The operator is the PIN session this counter was opened with. The till itself is NOT read from
-  // it: which terminal the shift is on is the server's answer (see the context effect below).
-  const operator = usePosSession();
+  // The operator is this browser's PIN session, restored only when `/auth/me` confirms it.
+  // The till itself is NOT read from it: which terminal the shift is on is the server's answer
+  // (see the context effect below), narrowed to the terminal the PIN was entered on.
+  const { operator, checking, unlock, lock } = useCounterSession();
 
   const [context, setContext] = React.useState<TillContext | null>(null);
   const [contextError, setContextError] = React.useState<TillError | null>(null);
@@ -270,11 +224,12 @@ export function PosScreen() {
     };
   }, [operator, contextNonce]);
 
-  // More than one terminal on a branch is a choice the PIN sign-in endpoint will make; until it
-  // does, the counter shows the first one the server reports rather than inventing a name.
-  const till = context?.terminals[0];
+  // More than one terminal on a branch is a choice the PIN sign-in panel makes; the counter
+  // sells from the till that PIN was entered on, falling back to the first the server reports
+  // rather than inventing a name.
+  const till =
+    context?.terminals.find((t) => t.id === operator?.terminalId) ?? context?.terminals[0];
   const drawer = till ? context?.openRegisters[till.id] : undefined;
-  const cashierName = operator?.staffName ?? "";
 
   // ---- Catalogue -----------------------------------------------------------------------------
 
@@ -410,19 +365,7 @@ export function PosScreen() {
     setPrinting(true);
     try {
       const paper = await printReceipt(receipt.receipt.id);
-      const frame = document.createElement("iframe");
-      frame.setAttribute("aria-hidden", "true");
-      frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
-      document.body.appendChild(frame);
-      const doc = frame.contentDocument;
-      if (doc) {
-        doc.open();
-        doc.write(receiptHtml(paper));
-        doc.close();
-        frame.contentWindow?.focus();
-        frame.contentWindow?.print();
-      }
-      window.setTimeout(() => frame.remove(), 60_000);
+      printReceiptPaper(paper);
       flash(`${paper.receiptNo} sent to the printer.`);
     } catch (error) {
       flash(toTillError(error).message);
@@ -617,8 +560,16 @@ export function PosScreen() {
 
   // ---- Render --------------------------------------------------------------------------------
 
-  // Nobody is behind the counter until they have opened it with their PIN.
-  if (!operator) return <PosLoginPanel />;
+  // Nobody is behind the counter until they have opened it with their PIN. A reload checks the
+  // saved operator against the server before the gate comes down.
+  if (checking) {
+    return (
+      <Card className="mx-auto max-w-md gap-4 py-8 text-center">
+        <CardContent className="text-sm text-muted-foreground">Checking who opened this counter…</CardContent>
+      </Card>
+    );
+  }
+  if (!operator) return <PosLoginPanel onUnlock={unlock} />;
 
   if (loadingContext && !context) {
     return (
@@ -716,7 +667,7 @@ export function PosScreen() {
           <div className="flex items-center gap-2 rounded-lg border bg-card px-3 py-1.5">
             <UserRoundIcon className="size-4 text-muted-foreground" />
             <div className="leading-tight">
-              <div className="text-sm font-medium">{operator.staffName}</div>
+              <div className="text-sm font-medium">{operator.name}</div>
               <div className="text-[11px] text-muted-foreground">{operator.role}</div>
             </div>
           </div>
@@ -754,7 +705,7 @@ export function PosScreen() {
               <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" onClick={() => setLockOpen(true)}>
                 <LogOutIcon />
-                Lock and sign out
+                Lock the counter
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -1160,9 +1111,10 @@ export function PosScreen() {
               Lock the counter
             </DialogTitle>
             <DialogDescription>
-              The PIN session ends and the gate comes back up with it. The drawer is left open on
-              purpose: a shift is closed by counting it, from the counter menu, not by locking the
-              screen.
+              The gate comes back up, and the next sale needs the next cashier&rsquo;s PIN. The
+              drawer is left open on purpose: a shift is closed by counting it, from the counter
+              menu, not by locking the screen. Signing out of the whole app is a separate act, from
+              the sidebar.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1173,10 +1125,10 @@ export function PosScreen() {
               variant="destructive"
               onClick={() => {
                 setLockOpen(false);
-                lockPos();
+                lock();
               }}
             >
-              Lock and sign out
+              Lock the counter
             </Button>
           </DialogFooter>
         </DialogContent>

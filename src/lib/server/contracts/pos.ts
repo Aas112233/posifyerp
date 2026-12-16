@@ -27,8 +27,13 @@ export const tillCatalogSchema = z.object({
   barcode: z.string().trim().min(3).max(64).optional(),
   category: uuid.optional(),
   /** A till usually hides items it cannot sell, but the "sell it anyway, the count is wrong"
-   *  flow needs them visible, so this is the caller's question rather than a server opinion. */
-  includeOutOfStock: z.boolean().default(false),
+   *  flow needs them visible, so this is the caller's question rather than a server opinion.
+   *  A query parameter is a string; `z.coerce.boolean()` would read "false" as true, so the
+   *  two literal words are parsed and mapped — the idiom `inventory.ts` already uses. */
+  includeOutOfStock: z
+    .enum(['true', 'false'])
+    .transform((value) => value === 'true')
+    .default(false),
   limit: z.coerce.number().int().min(1).max(100).default(30),
 })
   .refine((query) => query.q !== undefined || query.barcode !== undefined || query.category !== undefined, {

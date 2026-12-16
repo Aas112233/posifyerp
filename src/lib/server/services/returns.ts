@@ -449,6 +449,25 @@ export async function createSaleReturn(
       throw new ApiError('INTERNAL', 'The return was not written. Nothing was changed.')
     }
 
+    // The receipt itself gains the fact that goods came back. Without this the status enum's
+    // `part_returned` / `returned` are reachable by nobody: the sale list would advertise a
+    // filter no row can ever satisfy, and a fully refunded receipt would keep reading as plain
+    // `completed` to every screen and every audit sample. One row is decided here, in the same
+    // transaction as the lines: the database compares sold against returned, and only a sale
+    // still marked `completed` is moved — a later partial never downgrades a full return.
+    await client.query(
+      `UPDATE sales s
+          SET status = CASE WHEN NOT EXISTS (
+                SELECT 1 FROM sale_items si
+                 WHERE si.sale_id = s.id
+                   AND si.quantity > COALESCE(
+                     (SELECT sum(srl.quantity) FROM sale_return_lines srl WHERE srl.sale_item_id = si.id),
+                     0)
+              ) THEN 'returned'::sale_status ELSE 'part_returned'::sale_status END
+        WHERE s.id = $1 AND s.status = 'completed'`,
+      [saleId],
+    )
+
     // A product with no stock_levels row for this branch would be refunded and restocked nowhere,
     // silently. The movement count is the tell: one per distinct product, or the transaction stops.
     if (input.restocked) {

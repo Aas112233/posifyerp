@@ -45,12 +45,73 @@ reader needs to know which sentence to trust today.
   back to the gift card with a ledger row that names the return, and paid out of the register that
   took the cash. Restock is per product in base units; a product with no `stock_levels` row at this
   branch stops the transaction rather than refunding into thin air.
+- Quotations (module: `/sales/quotations` on the API, migration 0016):
+  `GET|POST /api/v1/quotations` (keyset list + exact `quote=` lookup; create prices every line
+  from the catalogue in SQL — the body cannot express a price — and derives subtotal, discounts,
+  VAT and total FROM the stored lines, one transaction), `GET /api/v1/quotations/:id`,
+  `POST :id/decline` (decline is not delete: who closed it and why stays on the book) and
+  `POST :id/convert`, which locks the quote, rings the sale through the same sale statement
+  (`createSaleWithin`, same transaction, same idempotency key) and links them inside the lock.
+  Conversion re-prices at today's catalogue by design; the response shows the promised total and
+  the receipt total side by side so a moved price is visible at the counter. An expired quote
+  refuses conversion in words. Grants: `sales.view` to read, `sales.create` to issue, sell or
+  close — quoting is promising a sale you may already ring, not a new door.
 - `GET /api/v1/pos/day` — the trading day: takings by tender, voids and returns kept separate (with
   the returns that did not restock called out), and each shift's expected, counted and variance. It
   reports a day; it does not lock one. Locking is a decision with a table of its own, not a flag.
+- The inventory module (`npm run verify:inventory`, 91 checks over HTTP):
+  `GET /api/v1/inventory/stock` and `/movements` are keyset pages scoped to the caller's
+  branch, which is read from `app_sessions` and never from the request;
+  `GET|POST /api/v1/inventory/adjustments` plus `/adjustments/:id/approve|decline`,
+  `GET|POST /api/v1/inventory/transfers` plus `/transfers/:id`, and — since `0013` —
+  the count lifecycle `GET|POST /inventory/counts` with `/counts/:id/lines|submit|approve`,
+  `POST /inventory/opening`, and `POST /inventory/transfers/requests` with
+  `/transfers/:id/approve|decline`. Every write is one transaction and one `Idempotency-Key`.
+  - **The approval split is the design, not a formality.** `inventory.adjust` raises a
+    correction and stores it `pending`; nothing moves until a holder of `inventory.approve`
+    posts it, and the header row is locked with `FOR UPDATE` so two approvers cannot post
+    the same document twice. A role holding both (Administrator, Owner) posts in one step.
+  - **A transfer is two movements that only mean anything together.** Both legs are posted
+    in one transaction under one reference allocated by the database
+    (`next_document_number`, `0011`); the origin is the session's branch, so no operator can
+    ship stock out of a shop they do not work in, and a refused transfer leaves no header,
+    no reference and no movement.
+  - **The stock guard is the `UPDATE`'s `WHERE`.** `on_hand + delta >= 0` is decided by the
+    database with the row locked; the pre-check that names every short product is a courtesy
+    for the operator, not the decision.
+  - Quantity lines store base units, converted once at the boundary through
+    `product_units.fraction`; a transfer line also stores the unit snapshot the paper needs.
+    A unit the product is not stocked in is refused rather than read as the base unit.
+  - **A count is a snapshot, an approval is the movement** (`0013`). Starting a sheet freezes
+    `expected_qty` for the branch; lines may be recorded (in the operator's unit, converted
+    once) while the sheet is `in_progress`; `submit` hands it to a signer; `approve` — a
+    separate grant — posts every non-zero variance as one `count` movement under the sheet's
+    reference, in one transaction, guarded by `FOR UPDATE` so a double signature posts once.
+    An approval can still be refused by the shelf itself: stock moved while the sheet was
+    open, so the variance is arithmetically impossible and the whole approval unwinds.
+    `opening` is the matching movement type for a branch's first-ever stock row; where a
+    level already exists the write refuses with CONFLICT, because after trading any change
+    is an adjustment with a reason and an approver.
+  - **Requests move nothing; approval by the ORIGIN ships them.** `POST /transfers/requests`
+    stores `requested` with no stock check (a request is the evening's plan, not today's
+    shelf); `approve` requires `inventory.approve`, requires the caller to hold the origin,
+    checks and posts both legs under the request's reference, and flips the document to
+    `received` dated the day it shipped. `decline` needs a reason. A direct `POST /transfers`
+    still means the goods already moved — the half-state stays forbidden.
 - Session cookie, CSRF defences, rate limiting, security headers, least-privilege DB role.
 
 **Not real yet**:
+
+- The catalog master endpoints (module 1 of the screen migration plan, 0010):
+  `GET|POST /api/v1/products`, `GET|PATCH /api/v1/products/:id`, and the five small masters —
+  `/api/v1/units`, `/categories`, `/brands`, `/vat-types`, `/price-channels` (+ `[id]` siblings,
+  and `POST /price-channels/:id/default` for moving the shelf designation). `0010` gave the
+  product form its real homes: `price_channels`, `product_channel_prices`, `product_thresholds`,
+  and the flag/loyalty columns on `products` that lived only in the browser before. Proven in
+  `npm run verify`'s *catalog master over HTTP* section (207/207: create/replay/conflict/RBAC,
+  keyset + filters, grid round-trip, the single-default channel index, the loyalty CHECK, the
+  category cycle walk) — and the six `/products` screens still render
+  from `productsStore`. Neither, yet, is the till's pricing path switched to the channel rows.
 
 - Of the 82 routes under `/(app)/`, two read the database — `/sales` (the reference migration)
   and `/pos` — and the remainder still render from the client-side collections in
@@ -228,13 +289,30 @@ Response headers: `x-request-id`, `cache-control: private, no-store` on every AP
 | `GET /api/v1/auth/me` | session | — | no | — |
 | `POST /api/v1/auth/password/change` | session | — | no | — |
 | `GET /api/v1/sales` | session | `sales.view` **or** `sales.view_own` | no | — |
+| `GET /api/v1/sales/:id` | session | `sales.view` **or** `sales.view_own` (own rows only) | no | 240 / min |
 | `POST /api/v1/sales` | session | `sales.create` | **required** | 120 / min |
+| `PATCH /api/v1/sales/:id` | session | `sales.create`; moving the trading day also `sales.backdate` | no | 60 / min |
 | `POST /api/v1/sales/:id/void` | session | `sales.void`, or `sales.void_own` in the till window | **required** | 60 / min |
+| `GET /api/v1/products[/:id]` | session | `products.view` | no | — |
+| `POST /api/v1/products` · `PATCH /api/v1/products/:id` | session | `products.manage` | POST **required** | 60–120 / min |
+| `GET /api/v1/suppliers` · `/api/v1/suppliers/:id` | session | `purchasing.view` | no | — |
+| `POST /api/v1/suppliers` · `PATCH`/`DELETE /api/v1/suppliers/:id` | session | `purchasing.manage` | POST **required** | 60 / min |
+| `GET /api/v1/purchases/orders` · `/orders/:id` | session | `purchasing.view` | no | — |
+| `POST /api/v1/purchases/orders` · `PATCH /orders/:id` · `POST /orders/:id/send|cancel|close` | session | `purchasing.manage` | POSTs **required** | 60 / min |
+| `GET /api/v1/purchases/invoices` · `/invoices/:id` | session | `purchasing.view` | no | — |
+| `POST /api/v1/purchases/invoices` | session | `purchasing.receive` | **required** | 60 / min |
+| `GET /api/v1/purchases/bills` · `/bills/:id` · `/bills/:id/payments` | session | `purchasing.view` | no | — |
+| `POST /api/v1/purchases/bills/:id/payments` | session | `purchasing.pay` | **required** | 60 / min |
+| `GET /api/v1/purchases/returns` · `/returns/:id` | session | `purchasing.view` | no | — |
+| `POST /api/v1/purchases/returns` | session | `purchasing.receive` | **required** | 60 / min |
+| `GET /api/v1/units · /categories · /brands · /vat-types · /price-channels` | session | `products.view` | no | — |
+| Writes to those masters | session | `products.manage`; VAT types and price channels `settings.manage` | POSTs **required** | — |
 
-Two of these deliberately carry no `permission:` option: `GET /api/v1/sales` (a coarse gate
-would lock out `sales.view_own` holders who are entitled to it) and the void route (own-void
-inside the window is allowed and a single-permission check would refuse it). Where a rule is
-finer than one flag, the service enforces it and refuses with the right wording.
+Three of these deliberately carry no `permission:` option: `GET /api/v1/sales` and
+`GET /api/v1/sales/:id` (a coarse gate would lock out `sales.view_own` holders who are
+entitled to their own rows) and the void route (own-void inside the window is allowed and a
+single-permission check would refuse it). Where a rule is finer than one flag, the service
+enforces it and refuses with the right wording.
 
 **`POST /api/v1/sales`** — `{ terminalId, registerId?, customerId?, saleOn?, lines[], payments[] }`.
 No price, no total, no tax, no receipt number, no branch, no staff id: all derived by the
@@ -265,6 +343,53 @@ a default would satisfy the column and defeat the control. Stock returns by `qua
 `WHERE status = 'completed'` guard inside the update means two simultaneous voids cannot both
 reverse the money — the loser reports `ALREADY_VOIDED`.
 
+**`GET /api/v1/sales/:id`** — the whole receipt in one read: header, lines (with their unit
+snapshot and base quantity), tenders, returns already made against it, and the void trail
+(who, when, why). Every child read walks its `sale_id` index, so one receipt costs one row
+per line. Scoped like the list: `sales.view` reads the branch, `sales.view_own` reads only
+the caller's own receipts; another branch's or another cashier's sale answers `404`.
+
+**`PATCH /api/v1/sales/:id`** — `{ customerId?, saleOn?, backdateReason? }`, strict. There is
+**no DELETE** on a sale: a receipt is a legal document, and erasing the row would erase the
+record that money was taken while leaving the drawer and the shelf unexplainable. The
+sanctioned undo is the void endpoint; goods coming back are a return. The PATCH body
+therefore has no field for a line, price, discount, tax or total — sending one is a `422`,
+not a silent strip. It corrects attribution only: `customerId` (or `null` for a walk-in)
+needs `sales.create`; moving `saleOn` additionally needs `sales.backdate`, an open
+accounting period for the target day, and a `backdateReason` whenever the new day is not
+today. A voided receipt is closed and refuses edits with `409`. Every change writes an
+activity row with the before/after values in the same transaction.
+
+
+**`POST /api/v1/purchases/invoices`** — `{ supplierId, poId?, issuedOn?, supplierRef?, vatTypeId?, discount?,
+freight?, termsDays?, notes?, lines[] }`. This one endpoint is the delivery, the payable and the audit:
+`AGENTS.md` is explicit that the purchase order moves nothing and the supplier paper is what arrives, so
+one transaction validates every line, converts to base units, posts the stock through `postStock`, marks
+`stock_posted`, writes the bill and the supplier balance, and derives the order’s received state — or none
+of it happens. The client sends unit costs (they belong to the supplier’s paper) and never a subtotal, a
+tax figure or a total: those come from `INVOICE_TOTALS`, in `numeric`, inside the same module the money
+suite can read. `discount > subtotal`, a zero-value invoice, a product that is not on the named order, an
+invoice with no lines, a date in a closed period, and a back date without `purchasing.backdate` and a
+reason are all refused before the header exists, so no number from the sequence is spent on a save that
+never happened.
+
+**Payables live once.** `supplier_bills` is the payable: `purchase_invoices.paid`, `.status` and `.due_at`,
+and `suppliers.overdue_balance`, were dropped in `0012` while the tables were empty, because a payables
+figure stored in two rows is right only while every writer remembers both. `supplier_bills.status` is now
+`GENERATED` from `paid` against `total`, and overdue-ness is computed against the clock in
+`v_payables_aging` — a bill crosses into overdue when the date passes, not when somebody writes a row. A
+payment runs as one statement (`PAYMENT_STATEMENT`) in which the settle guard `paid + amount <= total`
+decides whether the payment row, the balance movement and the audit row happen at all; `gift_card` and
+`store_credit` are refused as tenders out by a database check, and `cash` is accepted but does not touch a
+till drawer, because a supplier payment has no register in the schema to leave from.
+
+**A return is priced by the delivery.** `POST /api/v1/purchases/returns` takes `{ invoiceId, reason, lines[] }
+with product and quantity only: the unit, fraction and cost are copied from the invoice line the goods came
+off, and the credit cannot exceed what that paper delivered, so a return cannot invent a price or send back
+goods the supplier never sent on it. The value credits `suppliers.balance`, which is allowed to go negative
+— that is a credit the shop holds until the change that adds bank and cash accounts pays it out — and
+`v_supplier_balance_drift` returns a row the moment the stored figure and the documents disagree.
+
 ## Security decisions and what each one cost
 
 | Decision | Why, and the source |
@@ -287,6 +412,37 @@ reverse the money — the loser reports `ALREADY_VOIDED`.
 | Least-privilege runtime role, `CONNECTION LIMIT 40`, `statement_timeout 15 s`, `idle_in_transaction_session_timeout 30 s` | Injection reaching the app role can corrupt rows it may touch but cannot install a function. The timeouts are what stop one bad report from holding a lock the counter needs |
 | Transactions retry only `40001` and `40P01` | Those two are provably safe to re-run. Retrying a constraint violation is how a double-charge looks like a success |
 | `x-forwarded-for` used only as a bucket label, truncated | It is whatever the sender claimed unless a proxy we control rewrote it. Behind a reverse proxy this must read the proxy's value, or every per-IP bucket becomes unlimited buckets |
+| A dead session sends the browser to `/sign-in`, and the transport decides it | `src/lib/api/session-redirect.ts`. A 401 is the one refusal a screen must not be left rendering: there is nothing to read and nothing to fix on a page that can never load its data. The `redirecting` flag exists because a table fires several requests at once and they all fail in the same instant |
+
+### Who catches a signed-out browser, in what order
+
+Nobody is ever *authorised* by any of this; `apiRoute` decides that per call. These are the three
+places a browser that is no longer signed in finds out, cheapest first:
+
+1. **`src/proxy.ts`** — no session cookie at all. A stateless redirect, and the only thing a proxy
+   running at the edge can know. Sends `/sign-in?next=<path>`.
+2. **The screen itself, server-side** — `components/screens/sales-screen.tsx` calls
+   `currentPrincipal()` and `redirect('/sign-in')`. This is the strict answer: it can see
+   `app_sessions.revoked_at`, which the proxy cannot. Only screens that render server-side data can
+   afford it, and under `cacheComponents: true` it is why those screens are split into a static
+   `page.tsx` and a dynamic screen component.
+3. **The transports** — `lib/api/client.ts` on any 401, and `app-sidebar.tsx` on the shell's own
+   `/auth/me` read, which covers a page that fetches nothing else. This is the layer that catches an
+   idle deadline passing or a session revoked while the tab sat open: the cookie is present, so the
+   proxy let the page load, and the first request that needed the database is the one that says no.
+
+**The till is deliberately outside rule 3.** `lib/pos/api.ts` has its own transport, and a basket in
+progress is money: throwing a cashier to `/sign-in` because a session lapsed mid-sale loses the queue's
+work and the sale it already partly built. The counter instead keeps its own state (`sessionGone`) and
+shows a panel with a **Sign in again** button, so the person chooses the moment. `pos/session.ts` also
+holds a screen lock for the walk-away case, which is a different control from a redirect.
+
+Verified over HTTP: sign in → list 200; `/auth/sign-out` → 200; the same cookie on
+`/api/v1/staff` → **401 `UNAUTHENTICATED`**, which is the exact response the transport acts on; `/staff`
+with no cookie → **307 `/sign-in?next=%2Fstaff`**; `/sales` with a session the server will not accept →
+**307 `/sign-in?next=%2Fsales`**; `/sign-in` itself → 200, so the redirect cannot loop. The browser-side
+navigation is the part a headless sweep cannot watch: check it by signing out in one tab and clicking
+anything in another.
 
 ## Configuration
 
@@ -312,6 +468,8 @@ npm run dev                              # verify needs a running app
 npm run verify                           # 98 checks over real HTTP
 npm run verify:money                     # 51 checks, SQL only, no server needed
 npm run verify:screens                   # every route under /(app)/, fetched and classified
+npm run verify:inventory                   # 89 checks over real HTTP — stock documents only
+npm run verify:purchases                   # 73 checks over real HTTP — purchasing only
 npm run db:maintenance                   # retention sweeps; add --dry-run to measure only
 ```
 
@@ -376,31 +534,38 @@ Why each rule is there:
 What the next screen needs before it can follow: a DAL read (most resources have none yet) and
 a DTO. That is the real cost of the remaining eighty — the read model, not the JSX.
 
-### Why the till still loads demo terminals
+### The counter is on the API; the till-setup screen is not
 
-`/pos` prices, stocks and records through the server, and every operation the counter needs has an
-endpoint behind it now — twenty-one route modules under `/api/v1`, plus the two legacy reports
-routes. The domain's demo rows were still **not** deleted, and that is deliberate: deleting them is
-not a cleanup task, it is breaking seven modules that have nothing else to read. What is missing here
-is a screen migration, not an API.
+The demo collections are gone and `/pos` was rebuilt onto the endpoints: the PIN gate is
+`POST /api/v1/pos/sign-in` (`src/lib/pos/session.ts` keeps only this browser's display record of
+who opened it, re-proven against `/api/v1/auth/me` on every reload), the terminal and drawer come
+from `GET /api/v1/pos/context`, the grid from `GET /api/v1/pos/catalog`, and the cart maths lives
+in `src/lib/pos/cart.ts` as a declared preview — the server's receipt is the document. Locking the
+counter ends the screen's PIN record; the drawer stays open until it is counted.
 
-| Reader | Size | What it still does in the browser | Endpoint that already exists |
-| --- | --- | --- | --- |
-| `src/app/(app)/pos/setup/page.tsx` | 993 | `useCollection(posTerminalsStore)` renders and edits the tills | `GET`/`PATCH`/`POST /api/v1/pos/terminals` |
-| `src/components/forms/pos-forms.tsx` | 1027 | imports `createTerminal`, `updateTerminal`, `setApprovalPin` from `lib/data/pos` — it writes a hashed-looking PIN into a client collection | `POST`/`PATCH …/terminals/:id`, `PUT …/terminals/:id/approval-pin` |
-| `src/lib/data/pos-session.ts` | 465 | resolves the till, its register and the PIN locally | `pos/sign-in`, `pos/context`, `pos/shift/*` |
-| `src/lib/data/relations.ts` | 319 | draws the "POS tills" section from the store | a DAL read over `pos_terminals`, which exists |
-| `src/lib/data/printing.ts` | — | `terminalById()` for header text and print flags | `POST /api/v1/sales/:id/print` |
-| `src/lib/data/returns.ts` | — | `terminalById()` on a client-side refund path that the server now owns | `GET`/`POST /api/v1/sales/:id/returns` |
-| `src/components/print/printable.tsx` | — | `defaultTerminal()` for the printed header | the print DTO |
+Two things came out of wiring it. `/api/v1/pos/catalog` had been checking `products.view`, a grant
+the Cashier role deliberately does not hold — the till could not list what it sells, so the route
+now checks `pos.access` and the row dropped its `cost` column entirely: who may open a drawer is
+not entitled to the margin. And `includeOutOfStock` was declared `z.boolean()` on a query string,
+which no browser can send; it parses the two literal words now, the idiom `inventory.ts` uses.
+`verify` covers both, plus that the till catalogue is closed to strangers and refuses an
+unfiltered read.
 
-`lib/data/pos.ts` itself is 1171 lines: the store, the demo rows, and the client-side twins of
-endpoints that now exist. It is the last thing standing between this domain and its deletion.
+Still unbuilt from this domain:
 
-Four of those seven are modules other screens import, not the till itself, so a row deleted "because
-`/pos` does not need it any more" would empty the setup screen and the POS section of the relations
-browser while the till carried on looking correct. The rule this domain is being finished under:
-**delete the rows in the same change that removes their last reader**, one reader group per change.
+| Reader | What it needs | Endpoint that already exists |
+| --- | --- | --- |
+| ~~`src/app/(app)/pos/setup/page.tsx`~~ — rebuilt as `PosSetupScreen` on the terminal endpoints | — | `GET`/`POST`/`PATCH /api/v1/pos/terminals[/:id]`, `PUT …/approval-pin` |
+| counter codes and PINs (`pos_terminal_staff`, `staff.pos_user_id`) | staff-write endpoints that do not exist yet; the setup screen says so rather than faking a store | none |
+| ~~`/sales/returns`~~ — rebuilt as `SalesReturnsScreen`: exact-receipt lookup, per-line `returnable` caps, reason + restock switch, settlement answer | — | `GET`/`POST /api/v1/sales/:id/returns` |
+| `/print/[id]` (still a placeholder) | render one stored receipt | `POST /api/v1/sales/:id/print` |
+
+Two money-path facts came out of building the picker. `GET /api/v1/sales` gained a `receipt`
+parameter — exact match on the UNIQUE `receipt_no`, the indexed lookup a cashier needs when the
+paper is in their hand. And nothing in the codebase ever wrote `part_returned`/`returned` even
+though the receipts list filters on them: `createSaleReturn` now flips the sale's status inside
+its own transaction (partial stays partial, full goes `returned`, never downgrading), which the
+suite asserts at both stages.
 
 Genuinely unfinished here, as opposed to merely un-migrated:
 

@@ -2,6 +2,17 @@ import type { ReportDefinition, ReportGroupKey, ReportGroups } from "./types";
 
 // The catalogue. Metadata only — safe to import from client components, and it
 // contains no data, so nothing leaks into the browser bundle beyond labels.
+//
+// WHAT A DEFINITION IS AND IS NOT
+//   It is the *shape* of a report: what it is grouped by, which measures it shows, how each
+//   one reads. It is not the SQL. Every number here comes from `lib/server/services/report-sql.ts`,
+//   which decides how the figure is produced; this file only says how it is presented. A
+//   measure key with no column behind it in that file is a bug the build will not catch, which
+//   is why `reportSpecs` is keyed by these ids and `verify:reports` runs every one of them.
+//
+//   `source` names the domain the report answers questions about — the line of the till, the
+//   shelf, the supplier's paper — not a table. Several of them read more than one table to
+//   produce one honest figure (a sale's revenue comes from `sale_items`, its VAT from `sales`).
 
 export const periodPresets = [
   { key: "today", label: "Today", days: 1 },
@@ -9,7 +20,9 @@ export const periodPresets = [
   { key: "30d", label: "30 days", days: 30 },
   { key: "90d", label: "90 days", days: 90 },
   { key: "mtd", label: "Month to date", days: 0 },
-  { key: "all", label: "All data", days: 0 },
+  // A year, not "all data": the engine refuses a window longer than `MAX_PERIOD_DAYS`, and a
+  // preset that is always refused is a control that lies.
+  { key: "12m", label: "12 months", days: 365 },
 ] as const;
 
 export type PeriodPresetKey = (typeof periodPresets)[number]["key"];
@@ -45,6 +58,18 @@ const sales: ReportDefinition[] = [
       { kind: "sum", key: "net", label: "Net sales", format: "currency", field: "net" },
       { kind: "sum", key: "tax", label: "VAT", format: "currency", field: "tax" },
       { kind: "sum", key: "cost", label: "Cost of sales", format: "currency", field: "cost" },
+      // A refund is its own document (`sale_returns`) dated the day the goods came back, so it
+      // is not already inside the two figures above. Without it, a month with a big return
+      // reads as a better month than it was.
+      { kind: "sum", key: "refunds", label: "Refunds", format: "currency", field: "refunds" },
+      {
+        kind: "difference",
+        key: "netAfterRefunds",
+        label: "Net after refunds",
+        format: "currency",
+        numerator: "net",
+        denominator: "refunds",
+      },
       { kind: "difference", key: "profit", label: "Gross profit", format: "currency", numerator: "net", denominator: "cost" },
       { kind: "ratio", key: "margin", label: "Margin", format: "percent", numerator: "profit", denominator: "net", scale: 100, decimals: 1 },
       { kind: "ratio", key: "basket", label: "Avg. order", format: "currency", numerator: "net", denominator: "orders", decimals: 2 },
@@ -128,21 +153,26 @@ const sales: ReportDefinition[] = [
     source: "saleLines",
     dateField: "date",
     dimensions: [{ key: "method", label: "Payment method", field: "method" }],
+    // The figure is `tendered`, not `net`, and the word matters: a payment row records what the
+    // customer handed over, VAT included. Nothing on a receipt says how a sale's VAT split across
+    // the card and the cash that paid for it, so the method mix can only honestly report the
+    // charged amount — and calling it "Net sales" would make this screen disagree with the sales
+    // summary about the shop's own revenue.
     measures: [
       { kind: "countDistinct", key: "orders", label: "Orders", format: "number", field: "receiptNo" },
-      { kind: "sum", key: "net", label: "Net sales", format: "currency", field: "net" },
-      { kind: "ratio", key: "basket", label: "Avg. order", format: "currency", numerator: "net", denominator: "orders", decimals: 2 },
-      { kind: "share", key: "share", label: "% of tender", format: "percent", of: "net", decimals: 1 },
+      { kind: "sum", key: "tendered", label: "Amount tendered", format: "currency", field: "tendered" },
+      { kind: "ratio", key: "basket", label: "Avg. order", format: "currency", numerator: "tendered", denominator: "orders", decimals: 2 },
+      { kind: "share", key: "share", label: "% of tender", format: "percent", of: "tendered", decimals: 1 },
     ],
-    headline: ["net", "orders"],
+    headline: ["tendered", "orders"],
     filters: ["branch"],
     chart: {
       type: "pie",
       label: "Tender mix",
-      series: [{ measure: "net", label: "Net sales", color: "var(--color-chart-1)" }],
+      series: [{ measure: "tendered", label: "Amount tendered", color: "var(--color-chart-1)" }],
     },
-    sort: { key: "net", dir: "desc" },
-    progressBar: "net",
+    sort: { key: "tendered", dir: "desc" },
+    progressBar: "tendered",
   },
   {
     id: "sales-by-staff",
@@ -283,7 +313,6 @@ const inventory: ReportDefinition[] = [
     purpose: "Items at or below reorder point, with the quantity to buy and its cost.",
     group: "inventory",
     source: "stockLevels",
-    preFilter: [{ field: "status", in: ["low", "out"] }],
     dimensions: [
       { key: "product", label: "Product", field: "productName" },
       { key: "branch", label: "Branch", field: "branchName" },
@@ -459,7 +488,6 @@ const finance: ReportDefinition[] = [
     purpose: "Who owes money, how much, and how close each customer is to their credit limit.",
     group: "finance",
     source: "customers",
-    preFilter: [{ field: "due", greaterThan: 0 }],
     dimensions: [
       { key: "customer", label: "Customer", field: "name" },
       { key: "group", label: "Customer group", field: "groupName" },
@@ -469,10 +497,12 @@ const finance: ReportDefinition[] = [
       { kind: "sum", key: "due", label: "Owed", format: "currency", field: "due" },
       { kind: "sum", key: "limit", label: "Credit limit", format: "currency", field: "creditLimit" },
       { kind: "ratio", key: "usage", label: "Limit used", format: "percent", numerator: "due", denominator: "limit", scale: 100, decimals: 1 },
-      { kind: "sum", key: "spent", label: "Lifetime spend", format: "currency", field: "totalSpent" },
-      { kind: "sum", key: "visits", label: "Visits", format: "number", field: "visits" },
+      // "Lifetime spend" and "Visits" were here, and both were columns of the demo row. The
+      // register holds `due` and `credit_limit` and nothing else per customer: the two figures
+      // would mean summing a customer's whole sales history inside a request, which is the one
+      // read the scale rules refuse. They return when a rollup holds them.
     ],
-    headline: ["due", "spent"],
+    headline: ["due", "limit"],
     chart: {
       type: "bar",
       label: "Amount owed by customer",

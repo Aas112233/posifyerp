@@ -1,8 +1,19 @@
 "use client";
 
+import * as React from "react";
+import { useRouter } from "next/navigation";
+import { BanIcon, PencilIcon, PrinterIcon, RotateCcwIcon } from "lucide-react";
+import { toast } from "sonner";
+
 import { DataTablePage, type Column } from "@/components/shared/data-table-page";
+import type { RowAction } from "@/components/shared/row-actions";
 import { StatusBadge } from "@/components/shared/status-badge";
-import { getActiveCurrency } from "@/lib/utils";
+import { SaleDetailDialog } from "@/components/screens/sale-detail-dialog";
+import { SaleEditDialog } from "@/components/screens/sale-edit-dialog";
+import { SaleVoidDialog } from "@/components/screens/sale-void-dialog";
+import { printReceipt } from "@/lib/pos/api";
+import { printReceiptPaper } from "@/lib/print-receipt";
+import { formatMoneyString } from "@/lib/utils";
 
 /**
  * The rows the server read, exactly as they arrived.
@@ -25,32 +36,10 @@ export type SaleRowView = {
   branchName: string | null;
   itemCount: number;
   tenderMethods: string[];
-  /** A decimal STRING, straight from `numeric(14,2)`. See `money()`. */
+  /** A decimal STRING, straight from `numeric(14,2)`. See `formatMoneyString()`. */
   total: string;
   status: string;
 };
-
-/**
- * Money for display, without a floating-point step.
- *
- * `formatCurrency(amount: number)` is the app's helper and it is right for anything already
- * held as a number. A receipt total is not: it arrives as an exact decimal string, and
- * `Number("36.10")` on the way to the screen is how a figure that was exact in the database
- * becomes a rounding argument at the counter. So the symbol is taken from the same currency
- * the rest of the app uses and the digits are grouped from the string itself.
- */
-function money(value: string) {
-  const currency = getActiveCurrency();
-  const symbol = new Intl.NumberFormat("en-US", { style: "currency", currency })
-    .formatToParts(0)
-    .find((part) => part.type === "currency")?.value ?? currency;
-
-  const negative = value.trimStart().startsWith("-");
-  const unsigned = negative ? value.trimStart().slice(1) : value.trimStart();
-  const [whole, fraction = ""] = unsigned.split(".");
-  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  return `${negative ? "-" : ""}${symbol} ${grouped}${fraction ? `.${fraction}` : ""}`;
-}
 
 /** `gift_card` reads better on a receipt than `gift card`, and `mobile_money` than nothing. */
 function tenders(methods: string[]) {
@@ -95,7 +84,7 @@ const columns: Column<SaleRowView>[] = [
     key: "total",
     header: "Total",
     align: "right",
-    cell: (row) => <span className="font-medium tabular-nums">{money(row.total)}</span>,
+    cell: (row) => <span className="font-medium tabular-nums">{formatMoneyString(row.total)}</span>,
     // The string sorts wrong as text ("9.00" after "10.00"), and parsing it to a number for a
     // sort would not touch the amount itself — ordering does not have to be exact money maths.
     sortValue: (row) => Number(row.total),
@@ -103,20 +92,159 @@ const columns: Column<SaleRowView>[] = [
   { key: "status", header: "Status", align: "right", cell: (row) => <StatusBadge status={row.status} /> },
 ];
 
-export function SalesTable({ rows, hasMore }: { rows: SaleRowView[]; hasMore: boolean }) {
+export type SaleTablePermissions = {
+  /** `sales.create` — correct who a receipt belongs to. */
+  canEdit: boolean;
+  /** `sales.backdate` — move a receipt to another trading day. */
+  canBackdate: boolean;
+  /** `sales.void` or `sales.void_own` — reverse a receipt. */
+  canVoid: boolean;
+  /** The returns endpoint is guarded by `sales.void`. */
+  canReturn: boolean;
+};
+
+export function SalesTable({
+  rows,
+  hasMore,
+  permissions,
+}: {
+  rows: SaleRowView[];
+  hasMore: boolean;
+  permissions: SaleTablePermissions;
+}) {
+  const router = useRouter();
+  const [viewing, setViewing] = React.useState<SaleRowView | null>(null);
+  const [editing, setEditing] = React.useState<SaleRowView | null>(null);
+  const [voiding, setVoiding] = React.useState<SaleRowView | null>(null);
+  const [printingId, setPrintingId] = React.useState<string | null>(null);
+
+  // The rows come from a server component; a refresh re-runs that read so a void or an
+  // edit is visible in the list without a full page reload.
+  const refresh = React.useCallback(() => router.refresh(), [router]);
+
+  async function reprint(row: SaleRowView) {
+    setPrintingId(row.id);
+    try {
+      const paper = await printReceipt(row.id);
+      printReceiptPaper(paper);
+      toast.success(`${paper.receiptNo} sent to the printer.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The receipt could not be printed.");
+    } finally {
+      setPrintingId(null);
+    }
+  }
+
+  // View is built into the table and calls this instead of its generic column dump, so
+  // opening a receipt shows the lines, tenders and return history the row does not carry.
+  // Edit and Delete are NOT passed as `onEdit`/`onDelete`: Edit is state-aware (a voided
+  // receipt is closed) and there is no Delete on a legal document — Void is the undo.
+  const rowActions = (row: SaleRowView): RowAction<SaleRowView>[] => {
+    const actions: RowAction<SaleRowView>[] = [];
+    if (permissions.canEdit) {
+      actions.push({
+        label: "Edit",
+        icon: PencilIcon,
+        disabled: row.status === "voided",
+        onClick: (target) => setEditing(target),
+      });
+    }
+    if (permissions.canVoid) {
+      actions.push({
+        label: "Void sale",
+        icon: BanIcon,
+        destructive: true,
+        disabled: row.status !== "completed",
+        onClick: (target) => setVoiding(target),
+      });
+    }
+    if (permissions.canReturn) {
+      actions.push({
+        label: "Record return",
+        icon: RotateCcwIcon,
+        disabled: row.status !== "completed" && row.status !== "part_returned",
+        onClick: (target) => router.push(`/sales/returns?receipt=${encodeURIComponent(target.receiptNo)}`),
+      });
+    }
+    actions.push({
+      label: printingId === row.id ? "Printing…" : "Reprint receipt",
+      icon: PrinterIcon,
+      disabled: printingId === row.id,
+      onClick: (target) => void reprint(target),
+    });
+    return actions;
+  };
+
   return (
-    <DataTablePage
-      title="All Sales"
-      description={
-        hasMore
-          ? "The 200 most recent receipts, returns and voids on your branch. Older ones are one page away."
-          : "Every sale, return and void on your branch."
-      }
-      searchPlaceholder="Search receipt, customer or staff…"
-      searchKeys={(row) => `${row.receiptNo} ${row.customerName ?? ""} ${row.staffName ?? ""} ${tenders(row.tenderMethods)}`}
-      columns={columns}
-      rows={rows}
-      emptyMessage="No receipts on this branch yet. Sales appear here as the counter rings them."
-    />
+    <>
+      <DataTablePage
+        title="All Sales"
+        description={
+          hasMore
+            ? "The 200 most recent receipts, returns and voids on your branch. Older ones are one page away."
+            : "Every sale, return and void on your branch."
+        }
+        searchPlaceholder="Search receipt, customer or staff…"
+        searchKeys={(row) => `${row.receiptNo} ${row.customerName ?? ""} ${row.staffName ?? ""} ${tenders(row.tenderMethods)}`}
+        columns={columns}
+        rows={rows}
+        rowLabel={(row) => row.receiptNo}
+        emptyMessage="No receipts on this branch yet. Sales appear here as the counter rings them."
+        onView={(row) => setViewing(row)}
+        rowActions={rowActions}
+      />
+
+      {viewing && (
+        <SaleDetailDialog
+          key={viewing.id}
+          saleId={viewing.id}
+          open
+          onOpenChange={(open) => {
+            if (!open) setViewing(null);
+          }}
+          canEdit={permissions.canEdit}
+          canVoid={permissions.canVoid}
+          onEdit={() => {
+            setEditing(viewing);
+            setViewing(null);
+          }}
+          onVoid={() => {
+            setVoiding(viewing);
+            setViewing(null);
+          }}
+        />
+      )}
+
+      {editing && (
+        <SaleEditDialog
+          key={editing.id}
+          saleId={editing.id}
+          open
+          onOpenChange={(open) => {
+            if (!open) setEditing(null);
+          }}
+          canBackdate={permissions.canBackdate}
+          onSaved={() => {
+            setEditing(null);
+            refresh();
+          }}
+        />
+      )}
+
+      {voiding && (
+        <SaleVoidDialog
+          key={voiding.id}
+          sale={{ id: voiding.id, receiptNo: voiding.receiptNo, total: voiding.total }}
+          open
+          onOpenChange={(open) => {
+            if (!open) setVoiding(null);
+          }}
+          onVoided={() => {
+            setVoiding(null);
+            refresh();
+          }}
+        />
+      )}
+    </>
   );
 }

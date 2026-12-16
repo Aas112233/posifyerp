@@ -23,6 +23,7 @@ import 'server-only'
 //   return values: only what the client needs, never the row.
 
 import { queryOne, withTransaction } from '../db/pool'
+import { getEnv } from '../env'
 import { ApiError } from '../http/errors'
 import { hashPassword, needsRehash, verifyPassword } from '../security/password'
 import { RATE, assertNotLockedOut, recordAuthAttempt, throwIfLimited } from '../security/ratelimit'
@@ -45,6 +46,8 @@ export type StaffRecord = {
 export type SignInOutcome = {
   token: string
   expiresAt: Date
+  /** The row's absolute deadline, so the cookie can be given exactly that life. */
+  absoluteExpiresAt: Date
   staff: { id: string; name: string; branchId: string; roleName: string }
 }
 
@@ -85,6 +88,7 @@ export async function signIn(input: {
   email: string
   password: string
   meta?: SessionMeta
+  remember?: boolean
 }): Promise<SignInOutcome> {
   // Cheapest gate first: a spray that never reaches the database is a spray that
   // costs the shop nothing.
@@ -124,18 +128,27 @@ export async function signIn(input: {
     await queryOne(`UPDATE staff SET password_hash = $2 WHERE id = $1 RETURNING id`, [staff.id, upgraded])
   }
 
-  const session = await createSession({ staffId: staff.id, branchId: staff.branch_id, meta: input.meta })
+  // "Remember me" lengthens the absolute backstop only. The idle deadline, the
+  // lockout and the revocation list all behave exactly as they do without it, so
+  // a remembered session is still a session this server can end at any moment.
+  const session = await createSession({
+    staffId: staff.id,
+    branchId: staff.branch_id,
+    meta: input.meta,
+    absoluteHours: input.remember ? getEnv().POSIFY_SESSION_REMEMBER_HOURS : undefined,
+  })
 
   await audit({
     staffId: staff.id,
     action: 'auth.signed_in',
     target: `staff:${staff.id}`,
-    metadata: { ip: input.meta?.ip ?? null },
+    metadata: { ip: input.meta?.ip ?? null, remembered: Boolean(input.remember) },
   })
 
   return {
     token: session.token,
     expiresAt: session.expiresAt,
+    absoluteExpiresAt: session.absoluteExpiresAt,
     staff: { id: staff.id, name: staff.name, branchId: staff.branch_id, roleName: staff.role_name },
   }
 }

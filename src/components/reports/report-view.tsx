@@ -20,6 +20,7 @@ import { ReportChart } from "@/components/reports/report-chart";
 import { ReportTable } from "@/components/reports/report-table";
 import { formatValue } from "@/components/reports/format-value";
 import { findReport, periodPresets } from "@/lib/reports/catalog";
+import { reportCsvUrl, runReport, type ReportFilterParams } from "@/lib/api/reports";
 import type { ReportResult } from "@/lib/reports/types";
 
 const FILTER_KEYS = ["branch", "staff", "register", "category", "method", "status"] as const;
@@ -53,49 +54,60 @@ export function ReportView() {
 
   // Status is derived from what has arrived for the *current* URL, so a filter
   // change shows the loading state without an extra setState in an effect.
-  const [payload, setPayload] = React.useState<{ url: string; result: ReportResult } | null>(null);
-  const [failure, setFailure] = React.useState<{ url: string; message: string } | null>(null);
+  const [payload, setPayload] = React.useState<{ key: string; result: ReportResult } | null>(null);
+  const [failure, setFailure] = React.useState<{ key: string; message: string } | null>(null);
   const [nonce, setNonce] = React.useState(0);
 
-  const queryString = React.useMemo(() => {
-    const search = new URLSearchParams();
-    for (const key of [...FILTER_KEYS, "group", "preset", "from", "to"]) {
-      const value = searchParams?.get(key);
-      if (value) search.set(key, value);
-    }
-    return search.toString();
+  // One object carries every filter the URL holds, and it is the only place this screen decides
+  // what a query parameter means. The run request and the CSV link are both built from it, so an
+  // exported file can never be of a different report than the one on the screen.
+  const filters = React.useMemo<ReportFilterParams>(() => {
+    const read = (key: string) => searchParams?.get(key) ?? undefined;
+    return {
+      preset: read("preset"),
+      from: read("from"),
+      to: read("to"),
+      group: read("group"),
+      branch: read("branch"),
+      staff: read("staff"),
+      register: read("register"),
+      category: read("category"),
+      method: read("method"),
+      status: read("status"),
+    };
   }, [searchParams]);
 
-  const requestUrl = React.useMemo(() => {
-    return `/api/reports/${reportId}${queryString ? `?${queryString}` : ""}`;
-  }, [reportId, queryString]);
+  // The identity of one answer: the report plus the filters that produced it. A filter change or a
+  // refresh has a different key, and an answer still arriving under the old key is ignored instead
+  // of being shown as though it matched the controls above it.
+  const requestKey = React.useMemo(
+    () => `${reportId}?${JSON.stringify(Object.entries(filters).filter(([, value]) => value))}`,
+    [reportId, filters]
+  );
 
   React.useEffect(() => {
     if (!definition) return;
     const controller = new AbortController();
 
-    fetch(requestUrl, { signal: controller.signal, headers: { accept: "application/json" } })
-      .then(async (response) => {
-        if (!response.ok) {
-          const body = (await response.json().catch(() => null)) as { error?: string } | null;
-          throw new Error(body?.error ?? `Report failed with status ${response.status}`);
-        }
-        return (await response.json()) as ReportResult;
-      })
-      .then((result) => setPayload({ url: requestUrl, result }))
+    runReport(reportId, filters, { signal: controller.signal })
+      .then((next) => setPayload({ key: requestKey, result: next }))
       .catch((cause: unknown) => {
+        // Abandoned because the operator moved on: the next answer wins, and a refusal for a
+        // request nobody is waiting for any more is noise rather than news.
         if (cause instanceof DOMException && cause.name === "AbortError") return;
         setFailure({
-          url: requestUrl,
+          key: requestKey,
+          // The API's own words, carried verbatim: a 403 here names the grant and the roles that
+          // hold it, and a 422 names the window that was too wide.
           message: cause instanceof Error ? cause.message : "Could not load this report",
         });
       });
 
     return () => controller.abort();
-  }, [requestUrl, definition, nonce]);
+  }, [reportId, filters, requestKey, definition, nonce]);
 
-  const result = payload?.url === requestUrl ? payload.result : null;
-  const error = failure?.url === requestUrl ? failure.message : "";
+  const result = payload?.key === requestKey ? payload.result : null;
+  const error = failure?.key === requestKey ? failure.message : "";
   const status: "loading" | "ready" | "error" = error ? "error" : result ? "ready" : "loading";
 
   const updateParams = React.useCallback(
@@ -137,16 +149,16 @@ export function ReportView() {
   const options = result?.filterOptions;
 
   const filterValue = (key: FilterKey) => searchParams?.get(key) ?? "";
-  const optionList = (key: FilterKey): { value: string; label: string }[] => {
-    const values = options?.[key];
-    if (!values) return [];
-    if (key === "branch") return (values as { value: string; label: string }[]).map((branch) => branch);
-    return (values as string[]).map((value) => ({ value, label: value }));
-  };
+  // Every option list arrives from the server as `{ value, label }`: `value` is the id (or enum
+  // label) the run endpoint accepts, `label` is what the operator reads. The screen never turns a
+  // label back into a filter, so two cashiers with one name cannot collapse into one row.
+  const optionList = (key: FilterKey): { value: string; label: string }[] => options?.[key] ?? [];
 
   const hasFilters = FILTER_KEYS.some((key) => filterValue(key));
-  const csvUrl = `${requestUrl}${requestUrl.includes("?") ? "&" : "?"}format=csv`;
-  const periodTitle = result?.period.label ?? "";
+  const csvUrl = reportCsvUrl(reportId, filters);
+  // A position report has no period, and a heading that names one would be a claim the engine
+  // did not make.
+  const periodTitle = result?.period?.label ?? "";
 
   return (
     <div className="flex flex-col gap-3">
@@ -180,39 +192,43 @@ export function ReportView() {
 
       <Panel className="no-print">
         <PanelBody className="flex flex-wrap items-end gap-3 py-4">
-          <div className="flex flex-col gap-1">
-            <span className="text-[11px] font-medium text-muted-foreground">Period</span>
-            <SegmentedControl
-              ariaLabel="Reporting period"
-              size="md"
-              className="h-8"
-              options={periodPresets.map((preset) => ({ value: preset.key, label: preset.label }))}
-              value={activePreset || "30d"}
-              onChange={(preset) => updateParams({ preset })}
-            />
-          </div>
-
+          {/* A position report has no period control at all: a picker that the run endpoint would
+              ignore is a control that lies about what the figures mean. */}
           {definition.dateField ? (
-            <div className="flex items-end gap-2">
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-from">
-                From
-                <DatePicker
-                  id="report-from"
-                  value={from}
-                  onChange={(value) => updateParams({ from: value })}
-                  className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
+            <>
+              <div className="flex flex-col gap-1">
+                <span className="text-[11px] font-medium text-muted-foreground">Period</span>
+                <SegmentedControl
+                  ariaLabel="Reporting period"
+                  size="md"
+                  className="h-8"
+                  options={periodPresets.map((preset) => ({ value: preset.key, label: preset.label }))}
+                  value={activePreset || "30d"}
+                  onChange={(preset) => updateParams({ preset })}
                 />
-              </label>
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-to">
-                To
-                <DatePicker
-                  id="report-to"
-                  value={to}
-                  onChange={(value) => updateParams({ to: value })}
-                  className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
-                />
-              </label>
-            </div>
+              </div>
+
+              <div className="flex items-end gap-2">
+                <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-from">
+                  From
+                  <DatePicker
+                    id="report-from"
+                    value={from}
+                    onChange={(value) => updateParams({ from: value })}
+                    className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground" htmlFor="report-to">
+                  To
+                  <DatePicker
+                    id="report-to"
+                    value={to}
+                    onChange={(value) => updateParams({ to: value })}
+                    className="h-8 w-auto min-w-[142px] justify-between px-2 text-[12.5px]"
+                  />
+                </label>
+              </div>
+            </>
           ) : (
             <p className="text-[11.5px] text-muted-foreground">
               Position report — always shows the current balance, the period does not apply.
@@ -311,7 +327,7 @@ export function ReportView() {
                       <DeltaBadge
                         value={tile.delta}
                         suffix={tile.format === "percent" ? " pp" : "%"}
-                        title={`Previous period: ${formatValue(tile.previous ?? 0, tile.format, tile.decimals)}`}
+                        title={`Previous period: ${formatValue(tile.previous ?? "", tile.format, tile.decimals)}`}
                       />
                       <span className="text-[11px] text-muted-foreground">vs previous</span>
                     </p>
@@ -333,7 +349,7 @@ export function ReportView() {
 
           <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
             <p className="max-w-3xl">
-              {periodTitle}
+              {periodTitle || "Position report — the balance as it stands now, not a period"}
               {result.comparisonPeriod
                 ? ` · compared with ${result.comparisonPeriod.from} → ${result.comparisonPeriod.to}`
                 : ""}

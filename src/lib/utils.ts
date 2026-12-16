@@ -85,12 +85,46 @@ export function formatCurrency(amount: number, currency = getActiveCurrency()) {
   }).format(amount);
 }
 
+/**
+ * Money that arrived as a decimal STRING, formatted without a float step.
+ *
+ * `formatCurrency` takes a number and is right for figures already held as one. A
+ * `numeric(14,2)` value from the API is not: `Number("36.10")` is how an exact
+ * database figure becomes a rounding argument at the counter, so the digits are
+ * grouped from the string itself and the symbol comes from the active currency.
+ */
+export function formatMoneyString(value: string, currency = getActiveCurrency()) {
+  const negative = value.trimStart().startsWith("-");
+  const unsigned = negative ? value.trimStart().slice(1) : value.trimStart();
+  const [whole, fraction = ""] = unsigned.split(".");
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${negative ? "-" : ""}${currencySymbol(currency)} ${grouped}${fraction ? `.${fraction}` : ""}`;
+}
+
 /** A bare quantity, shown with the master's quantity decimals. */
 export function formatQuantity(value: number) {
   return new Intl.NumberFormat("en-US", {
     minimumFractionDigits: 0,
     maximumFractionDigits: quantityDecimals,
   }).format(value);
+}
+
+/**
+ * A quantity that arrived as a decimal STRING (`numeric(14,3)`).
+ *
+ * Trailing zeros are trimmed from the string rather than by parsing: `"96.000"` is what the
+ * driver returns for a whole shelf count and `"2.500"` is half a pack, so the digits decide
+ * how it reads. `Number("0.0000001")`-style drift cannot appear here because nothing is
+ * converted — the sign, the grouping and the decimals are all string operations.
+ */
+export function formatQuantityString(value: string) {
+  const trimmed = value.trim();
+  const negative = trimmed.startsWith("-");
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [whole = "0", fraction = ""] = unsigned.split(".");
+  const kept = fraction.slice(0, quantityDecimals).replace(/0+$/, "");
+  const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${negative ? "-" : ""}${grouped}${kept ? `.${kept}` : ""}`;
 }
 
 export function formatCompact(amount: number, currency = getActiveCurrency()) {

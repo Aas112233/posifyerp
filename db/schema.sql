@@ -11,15 +11,14 @@
 -- PostgreSQL database dump
 --
 
-\restrict 6h1sYzBnm8VIYTCP0CM1cGsNX8kaTBXGXhGSqipu6Cd8gprDCQr1hTUb2rhwyUW
+\restrict Oawx4VJopL77wxr3ZbhuInZS7smOxiws11akmJTpYhUhg38TQFzb8t2BBVzFJzZ
 
--- Dumped from database version 18.7
--- Dumped by pg_dump version 18.7
+-- Dumped from database version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
+-- Dumped by pg_dump version 16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
 SET idle_in_transaction_session_timeout = 0;
-SET transaction_timeout = 0;
 SET client_encoding = 'UTF8';
 SET standard_conforming_strings = on;
 SELECT pg_catalog.set_config('search_path', '', false);
@@ -123,7 +122,9 @@ CREATE TYPE public.movement_type AS ENUM (
     'transfer_out',
     'return',
     'production_in',
-    'production_out'
+    'production_out',
+    'opening',
+    'count'
 );
 
 
@@ -247,17 +248,33 @@ CREATE TYPE public.transfer_state AS ENUM (
 
 
 --
+-- Name: next_document_number(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.next_document_number(p_kind text) RETURNS bigint
+    LANGUAGE sql
+    AS $$
+    INSERT INTO document_sequences (kind, next_number)
+    VALUES (p_kind, 2)
+    ON CONFLICT (kind) DO UPDATE
+       SET next_number = document_sequences.next_number + 1,
+           updated_at  = now()
+    RETURNING next_number - 1;
+$$;
+
+
+--
 -- Name: next_receipt_number(uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
 CREATE FUNCTION public.next_receipt_number(p_terminal uuid) RETURNS bigint
     LANGUAGE sql
-    AS $$
-    UPDATE receipt_sequences
-       SET next_number = next_number + 1,
-           updated_at  = now()
-     WHERE terminal_id = p_terminal
-    RETURNING next_number - 1;
+    AS $$
+    UPDATE receipt_sequences
+       SET next_number = next_number + 1,
+           updated_at  = now()
+     WHERE terminal_id = p_terminal
+    RETURNING next_number - 1;
 $$;
 
 
@@ -267,10 +284,10 @@ $$;
 
 CREATE FUNCTION public.pos_audit_append_only() RETURNS trigger
     LANGUAGE plpgsql
-    AS $$
-BEGIN
-    RAISE EXCEPTION 'pos_audit_events is append-only: % is not allowed', TG_OP;
-END;
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'pos_audit_events is append-only: % is not allowed', TG_OP;
+END;
 $$;
 
 
@@ -518,8 +535,24 @@ CREATE TABLE public.attendance (
     work_date date NOT NULL,
     clock_in timestamp with time zone,
     clock_out timestamp with time zone,
-    state public.attendance_state
+    state public.attendance_state,
+    recorded_by uuid,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
+
+
+--
+-- Name: COLUMN attendance.recorded_by; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.attendance.recorded_by IS 'Who keyed this day in. Null only for rows that predate this column.';
+
+
+--
+-- Name: COLUMN attendance.updated_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.attendance.updated_at IS 'When this entry was last corrected. A correction always carries its reason in the audit trail.';
 
 
 --
@@ -679,6 +712,18 @@ CREATE TABLE public.customers (
     due_last_paid_at timestamp with time zone,
     notes text,
     created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: document_sequences; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.document_sequences (
+    kind text NOT NULL,
+    next_number bigint DEFAULT 1 NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT document_sequences_next_number_check CHECK ((next_number > 0))
 );
 
 
@@ -957,8 +1002,24 @@ CREATE TABLE public.leave_requests (
     reason text,
     state public.leave_state DEFAULT 'pending'::public.leave_state NOT NULL,
     decided_by uuid,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    decided_at timestamp with time zone,
+    decision_note text
 );
+
+
+--
+-- Name: COLUMN leave_requests.decided_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.leave_requests.decided_at IS 'When the request was decided. Null while it is still pending; a decision with an actor and no time is not a record.';
+
+
+--
+-- Name: COLUMN leave_requests.decision_note; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.leave_requests.decision_note IS 'What the decider said. Free text, but it is the answer the employee is given when they ask.';
 
 
 --
@@ -1281,6 +1342,23 @@ CREATE TABLE public.pos_terminals (
 
 
 --
+-- Name: price_channels; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.price_channels (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    code text NOT NULL,
+    name text NOT NULL,
+    note text,
+    is_default boolean DEFAULT false NOT NULL,
+    status text DEFAULT 'active'::text NOT NULL,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    archived_at timestamp with time zone,
+    CONSTRAINT price_channels_status_check CHECK ((status = ANY (ARRAY['active'::text, 'archived'::text])))
+);
+
+
+--
 -- Name: print_documents; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1306,18 +1384,18 @@ PARTITION BY RANGE (issued_at);
 --
 
 CREATE TABLE public.print_documents_2026_12 (
-    id uuid DEFAULT gen_random_uuid() CONSTRAINT print_documents_id_not_null NOT NULL,
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
     terminal_id uuid,
     branch_id uuid,
-    kind text CONSTRAINT print_documents_kind_not_null NOT NULL,
-    number text CONSTRAINT print_documents_number_not_null NOT NULL,
+    kind text NOT NULL,
+    number text NOT NULL,
     source_id uuid,
-    party_name text CONSTRAINT print_documents_party_name_not_null NOT NULL,
-    payload jsonb CONSTRAINT print_documents_payload_not_null NOT NULL,
-    total numeric(14,2) CONSTRAINT print_documents_total_not_null NOT NULL,
-    tax numeric(14,2) DEFAULT 0 CONSTRAINT print_documents_tax_not_null NOT NULL,
-    print_count integer DEFAULT 0 CONSTRAINT print_documents_print_count_not_null NOT NULL,
-    issued_at timestamp with time zone DEFAULT now() CONSTRAINT print_documents_issued_at_not_null NOT NULL
+    party_name text NOT NULL,
+    payload jsonb NOT NULL,
+    total numeric(14,2) NOT NULL,
+    tax numeric(14,2) DEFAULT 0 NOT NULL,
+    print_count integer DEFAULT 0 NOT NULL,
+    issued_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -1326,18 +1404,18 @@ CREATE TABLE public.print_documents_2026_12 (
 --
 
 CREATE TABLE public.print_documents_2027_01 (
-    id uuid DEFAULT gen_random_uuid() CONSTRAINT print_documents_id_not_null NOT NULL,
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
     terminal_id uuid,
     branch_id uuid,
-    kind text CONSTRAINT print_documents_kind_not_null NOT NULL,
-    number text CONSTRAINT print_documents_number_not_null NOT NULL,
+    kind text NOT NULL,
+    number text NOT NULL,
     source_id uuid,
-    party_name text CONSTRAINT print_documents_party_name_not_null NOT NULL,
-    payload jsonb CONSTRAINT print_documents_payload_not_null NOT NULL,
-    total numeric(14,2) CONSTRAINT print_documents_total_not_null NOT NULL,
-    tax numeric(14,2) DEFAULT 0 CONSTRAINT print_documents_tax_not_null NOT NULL,
-    print_count integer DEFAULT 0 CONSTRAINT print_documents_print_count_not_null NOT NULL,
-    issued_at timestamp with time zone DEFAULT now() CONSTRAINT print_documents_issued_at_not_null NOT NULL
+    party_name text NOT NULL,
+    payload jsonb NOT NULL,
+    total numeric(14,2) NOT NULL,
+    tax numeric(14,2) DEFAULT 0 NOT NULL,
+    print_count integer DEFAULT 0 NOT NULL,
+    issued_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -1356,6 +1434,21 @@ CREATE TABLE public.product_batches (
 
 
 --
+-- Name: product_channel_prices; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.product_channel_prices (
+    product_id uuid NOT NULL,
+    channel_code text NOT NULL,
+    unit_id uuid NOT NULL,
+    price numeric(14,2) NOT NULL,
+    discount numeric(5,2) DEFAULT 0 NOT NULL,
+    CONSTRAINT product_channel_prices_discount_check CHECK (((discount >= (0)::numeric) AND (discount <= (100)::numeric))),
+    CONSTRAINT product_channel_prices_price_check CHECK ((price >= (0)::numeric))
+);
+
+
+--
 -- Name: product_option_templates; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1363,6 +1456,22 @@ CREATE TABLE public.product_option_templates (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     name text NOT NULL,
     options text[] DEFAULT '{}'::text[] NOT NULL
+);
+
+
+--
+-- Name: product_thresholds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.product_thresholds (
+    product_id uuid NOT NULL,
+    unit_id uuid NOT NULL,
+    min numeric(14,3) DEFAULT 0 NOT NULL,
+    max numeric(14,3),
+    reorder_alert numeric(14,3),
+    CONSTRAINT product_thresholds_check CHECK (((max IS NULL) OR (max >= min))),
+    CONSTRAINT product_thresholds_min_check CHECK ((min >= (0)::numeric)),
+    CONSTRAINT product_thresholds_reorder_alert_check CHECK (((reorder_alert IS NULL) OR (reorder_alert >= (0)::numeric)))
 );
 
 
@@ -1415,7 +1524,16 @@ CREATE TABLE public.products (
     status public.product_status DEFAULT 'active'::public.product_status NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     archived_at timestamp with time zone,
+    name_alt text,
+    description text,
+    saleable boolean DEFAULT true NOT NULL,
+    purchasable boolean DEFAULT true NOT NULL,
+    raw_material boolean DEFAULT false NOT NULL,
+    loyalty_mode text DEFAULT 'default'::text NOT NULL,
+    loyalty_points numeric(14,2) DEFAULT 0 NOT NULL,
     CONSTRAINT products_cost_check CHECK ((cost >= (0)::numeric)),
+    CONSTRAINT products_fixed_loyalty_needs_points CHECK (((loyalty_mode <> 'fixed'::text) OR (loyalty_points > (0)::numeric))),
+    CONSTRAINT products_loyalty_mode_check CHECK ((loyalty_mode = ANY (ARRAY['default'::text, 'fixed'::text, 'none'::text]))),
     CONSTRAINT products_price_check CHECK ((price >= (0)::numeric))
 );
 
@@ -1452,9 +1570,612 @@ CREATE TABLE public.purchase_invoice_lines (
     unit_cost numeric(14,2) NOT NULL,
     issued_at timestamp with time zone NOT NULL,
     supplier_id uuid NOT NULL,
-    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric))
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
 )
 PARTITION BY RANGE (issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2026_12; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2026_12 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_01; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_01 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_02; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_02 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_03; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_03 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_04; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_04 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_05; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_05 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_06; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_06 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_07; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_07 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_08; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_08 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_09; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_09 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_10; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_10 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_11; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_11 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2027_12; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2027_12 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_01; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_01 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_02; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_02 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_03; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_03 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_04; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_04 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_05; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_05 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_06; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_06 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_07; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_07 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_08; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_08 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_09; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_09 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_10; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_10 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_2028_11; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_2028_11 (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
+
+
+--
+-- Name: purchase_invoice_lines_default; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.purchase_invoice_lines_default (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    invoice_id uuid NOT NULL,
+    product_id uuid NOT NULL,
+    quantity numeric(14,3) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    unit_cost numeric(14,2) NOT NULL,
+    issued_at timestamp with time zone NOT NULL,
+    supplier_id uuid NOT NULL,
+    po_line_id uuid,
+    CONSTRAINT purchase_invoice_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_invoice_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
+);
 
 
 --
@@ -1465,7 +2186,7 @@ CREATE TABLE public.purchase_invoices (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     invoice_no text NOT NULL,
     supplier_id uuid NOT NULL,
-    branch_id uuid,
+    branch_id uuid NOT NULL,
     supplier_ref text,
     subtotal numeric(14,2) NOT NULL,
     discount numeric(14,2) DEFAULT 0 NOT NULL,
@@ -1473,14 +2194,26 @@ CREATE TABLE public.purchase_invoices (
     vat_type_id uuid,
     freight numeric(14,2) DEFAULT 0 NOT NULL,
     total numeric(14,2) NOT NULL,
-    paid numeric(14,2) DEFAULT 0 NOT NULL,
-    status public.bill_status DEFAULT 'open'::public.bill_status NOT NULL,
     notes text,
     issued_at timestamp with time zone DEFAULT now() NOT NULL,
-    due_at timestamp with time zone,
     stock_posted boolean DEFAULT false NOT NULL,
-    posted_at timestamp with time zone
+    posted_at timestamp with time zone,
+    po_id uuid,
+    created_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    backdated_by uuid,
+    backdate_reason text,
+    idempotency_key text,
+    CONSTRAINT purchase_invoices_parts_are_not_negative CHECK (((subtotal >= (0)::numeric) AND (discount >= (0)::numeric) AND (tax >= (0)::numeric) AND (freight >= (0)::numeric))),
+    CONSTRAINT purchase_invoices_total_is_the_arithmetic CHECK ((total = round((((subtotal - discount) + tax) + freight), 2)))
 );
+
+
+--
+-- Name: COLUMN purchase_invoices.stock_posted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_invoices.stock_posted IS 'The record that the goods went on the shelf, and the guard that makes a retry a no-op. It is set in the same statement that posts the stock, so it cannot claim delivery without movement or movement without delivery.';
 
 
 --
@@ -1498,8 +2231,19 @@ CREATE TABLE public.purchase_order_lines (
     base_unit_name text,
     quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
     unit_cost numeric(14,2) NOT NULL,
-    CONSTRAINT purchase_order_lines_fraction_check CHECK ((fraction > (0)::numeric))
+    invoiced_base numeric(14,3) DEFAULT 0 NOT NULL,
+    CONSTRAINT purchase_order_lines_fraction_check CHECK ((fraction > (0)::numeric)),
+    CONSTRAINT purchase_order_lines_invoiced_base_check CHECK ((invoiced_base >= (0)::numeric)),
+    CONSTRAINT purchase_order_lines_quantity_is_positive CHECK ((quantity > (0)::numeric)),
+    CONSTRAINT purchase_order_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
 );
+
+
+--
+-- Name: COLUMN purchase_order_lines.invoiced_base; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_order_lines.invoiced_base IS 'Base units of this line covered by purchase invoices so far. It can exceed quantity_base: the supplier''s invoice is what arrived, and under-delivery and over-delivery are both facts to record rather than refuse.';
 
 
 --
@@ -1517,8 +2261,40 @@ CREATE TABLE public.purchase_orders (
     total numeric(14,2) DEFAULT 0 NOT NULL,
     vat_type_id uuid,
     created_by uuid,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    notes text,
+    sent_at timestamp with time zone,
+    sent_by uuid,
+    cancelled_at timestamp with time zone,
+    cancelled_by uuid,
+    cancel_reason text,
+    closed_at timestamp with time zone,
+    idempotency_key text,
+    CONSTRAINT purchase_orders_cancellation_is_attributed CHECK (((cancelled_at IS NULL) OR ((cancelled_by IS NOT NULL) AND (cancel_reason IS NOT NULL) AND (cancel_reason <> ''::text)))),
+    CONSTRAINT purchase_orders_dates_are_ordered CHECK (((expected_on IS NULL) OR (ordered_on IS NULL) OR (expected_on >= ordered_on))),
+    CONSTRAINT purchase_orders_total_is_not_negative CHECK ((total >= (0)::numeric))
 );
+
+
+--
+-- Name: COLUMN purchase_orders.status; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_orders.status IS 'draft → sent → (partially_received | received), or cancelled. A purchase order moves no stock: the goods arrive on the purchase invoice, and this column records where the ORDER is, not whether the shelf has the goods (AGENTS.md). partially_received and received are derived from the ordered and invoiced quantities on the lines, in one guarded UPDATE, by the invoice that caused them.';
+
+
+--
+-- Name: COLUMN purchase_orders.closed_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_orders.closed_at IS 'Stopped short of full delivery on purpose: the remainder is not coming. Set by the close endpoint, and the reason for it goes in the audit row.';
+
+
+--
+-- Name: COLUMN purchase_orders.idempotency_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_orders.idempotency_key IS 'The business stamp, not the replay claim. A retried save must not become two orders with two numbers on two pieces of paper.';
 
 
 --
@@ -1532,9 +2308,23 @@ CREATE TABLE public.purchase_return_lines (
     branch_id uuid NOT NULL,
     quantity numeric(14,3) NOT NULL,
     unit_cost numeric(14,2) NOT NULL,
+    unit_id uuid,
+    unit_name text,
+    fraction numeric(14,3) DEFAULT 1 NOT NULL,
+    base_unit_name text,
+    quantity_base numeric(14,3) GENERATED ALWAYS AS (round((quantity * fraction), 3)) STORED,
+    CONSTRAINT purchase_return_lines_fraction_check CHECK ((fraction > (0)::numeric)),
     CONSTRAINT purchase_return_lines_quantity_check CHECK ((quantity > (0)::numeric)),
-    CONSTRAINT purchase_return_lines_unit_cost_check CHECK ((unit_cost >= (0)::numeric))
+    CONSTRAINT purchase_return_lines_unit_cost_check CHECK ((unit_cost >= (0)::numeric)),
+    CONSTRAINT purchase_return_lines_unit_cost_is_not_negative CHECK ((unit_cost >= (0)::numeric))
 );
+
+
+--
+-- Name: COLUMN purchase_return_lines.quantity; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_return_lines.quantity IS 'The quantity on the return note, in `unit_name`, and the unit is the one the delivery came in: the line copies its unit, fraction and cost from the invoice line it came off rather than re-reading the product. What the stock ledger moves is `quantity_base`, which the database computes from the same two columns.';
 
 
 --
@@ -1554,9 +2344,19 @@ CREATE TABLE public.purchase_returns (
     account_id uuid,
     created_by uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT purchase_returns_amount_check CHECK ((amount >= (0)::numeric)),
+    invoice_id uuid,
+    idempotency_key text,
+    CONSTRAINT purchase_returns_amount_is_positive CHECK ((amount > (0)::numeric)),
+    CONSTRAINT purchase_returns_cancellation_is_attributed CHECK (((reason IS NULL) OR (reason <> ''::text))),
     CONSTRAINT purchase_returns_warehouse_mode_check CHECK ((warehouse_mode = ANY (ARRAY['single'::text, 'multi'::text])))
 );
+
+
+--
+-- Name: COLUMN purchase_returns.invoice_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.purchase_returns.invoice_id IS 'The invoice the goods came back from, when they came back from one. Returning against a named delivery is what makes "you cannot send back more than arrived" checkable; returning without one is a correction of the shelf and is refused by the endpoint, not by a constraint, because a return raised from a phone call is a real shop event with no paper behind it.';
 
 
 --
@@ -1868,7 +2668,9 @@ CREATE TABLE public.stock_count_lines (
     expected_qty numeric(14,3) NOT NULL,
     counted_qty numeric(14,3),
     variance numeric(14,3),
-    counted_at timestamp with time zone
+    counted_at timestamp with time zone,
+    CONSTRAINT stock_count_lines_counted_not_negative CHECK (((counted_qty IS NULL) OR (counted_qty >= (0)::numeric))),
+    CONSTRAINT stock_count_lines_variance_is_the_difference CHECK ((NOT (variance IS DISTINCT FROM (counted_qty - expected_qty))))
 );
 
 
@@ -1883,7 +2685,9 @@ CREATE TABLE public.stock_counts (
     state public.count_state DEFAULT 'in_progress'::public.count_state NOT NULL,
     started_by uuid,
     started_at timestamp with time zone DEFAULT now() NOT NULL,
-    approved_by uuid
+    approved_by uuid,
+    notes text,
+    approved_at timestamp with time zone
 );
 
 
@@ -1964,11 +2768,33 @@ CREATE TABLE public.supplier_bills (
     po_id uuid,
     total numeric(14,2) NOT NULL,
     paid numeric(14,2) DEFAULT 0 NOT NULL,
-    status public.bill_status DEFAULT 'open'::public.bill_status NOT NULL,
     billed_on date,
     due_on date,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    invoice_id uuid,
+    status public.bill_status GENERATED ALWAYS AS (
+CASE
+    WHEN (paid = (0)::numeric) THEN 'open'::public.bill_status
+    WHEN (paid < total) THEN 'part_paid'::public.bill_status
+    ELSE 'paid'::public.bill_status
+END) STORED,
+    CONSTRAINT supplier_bills_cannot_owe_more_than_billed CHECK (((paid >= (0)::numeric) AND (paid <= total))),
+    CONSTRAINT supplier_bills_total_is_owed_money CHECK ((total > (0)::numeric))
 );
+
+
+--
+-- Name: COLUMN supplier_bills.bill_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.supplier_bills.bill_no IS 'The invoice number, for a payable that came from an invoice: one document on paper, one number on it. The payables screen and the invoices screen therefore name the same thing the same way, and there is no second sequence to keep in step with the first.';
+
+
+--
+-- Name: COLUMN supplier_bills.invoice_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.supplier_bills.invoice_id IS 'The invoice this payable came from, when it came from one. UNIQUE, because an invoice cannot be owed twice; NULL for a credit raised without an invoice, which the returns path does not do today.';
 
 
 --
@@ -1980,8 +2806,15 @@ CREATE TABLE public.supplier_payments (
     bill_id uuid NOT NULL,
     amount numeric(14,2) NOT NULL,
     method public.payment_method NOT NULL,
-    paid_on date CONSTRAINT supplier_payments_paid_at_not_null NOT NULL,
-    recorded_by uuid
+    paid_on date NOT NULL,
+    recorded_by uuid,
+    reference text,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    backdated_by uuid,
+    backdate_reason text,
+    idempotency_key text,
+    CONSTRAINT supplier_payments_amount_is_positive CHECK ((amount > (0)::numeric)),
+    CONSTRAINT supplier_payments_method_is_money_out CHECK ((method <> ALL (ARRAY['gift_card'::public.payment_method, 'store_credit'::public.payment_method])))
 );
 
 
@@ -2005,9 +2838,30 @@ CREATE TABLE public.suppliers (
     phone text,
     email public.citext,
     balance numeric(14,2) DEFAULT 0 NOT NULL,
-    overdue_balance numeric(14,2) DEFAULT 0 NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    code text,
+    address text,
+    tax_number text,
+    contact_name text,
+    notes text,
+    terms_days integer DEFAULT 0 NOT NULL,
+    active boolean DEFAULT true NOT NULL,
+    CONSTRAINT suppliers_terms_days_check CHECK (((terms_days >= 0) AND (terms_days <= 365)))
 );
+
+
+--
+-- Name: COLUMN suppliers.balance; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.suppliers.balance IS 'What the shop owes this supplier, materialised. Written only by the transaction that writes the bill, the payment or the credit note that moves it, and reconciled by v_supplier_balance_drift. Negative means the supplier owes the shop credit.';
+
+
+--
+-- Name: COLUMN suppliers.terms_days; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.suppliers.terms_days IS 'Payment terms applied to a bill this supplier sends when the paperwork says no due date. A supplier-level default, not a chain-wide one: two suppliers on the same paper rarely invoice on the same terms.';
 
 
 --
@@ -2053,6 +2907,39 @@ CREATE VIEW public.v_loyalty_points_drift AS
      LEFT JOIN public.loyalty_entries e ON ((e.customer_id = c.id)))
   GROUP BY c.id, c.name, c.loyalty_points
  HAVING (c.loyalty_points <> (COALESCE(sum(e.points), (0)::bigint))::integer);
+
+
+--
+-- Name: v_payables_aging; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.v_payables_aging AS
+ SELECT sb.id AS bill_id,
+    sb.bill_no,
+    sb.supplier_id,
+    s.name AS supplier_name,
+    sb.total,
+    sb.paid,
+    (sb.total - sb.paid) AS outstanding,
+    sb.billed_on,
+    sb.due_on,
+    GREATEST(0, (CURRENT_DATE - sb.due_on)) AS days_overdue,
+        CASE
+            WHEN ((sb.total - sb.paid) <= (0)::numeric) THEN 'none'::text
+            WHEN ((sb.due_on IS NULL) OR (sb.due_on >= CURRENT_DATE)) THEN 'current'::text
+            WHEN (sb.due_on >= (CURRENT_DATE - 30)) THEN '1_30'::text
+            WHEN (sb.due_on >= (CURRENT_DATE - 60)) THEN '31_60'::text
+            ELSE 'over_60'::text
+        END AS bucket
+   FROM (public.supplier_bills sb
+     JOIN public.suppliers s ON ((s.id = sb.supplier_id)));
+
+
+--
+-- Name: VIEW v_payables_aging; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.v_payables_aging IS 'Aged payables per bill. The payables screen and the supplier-spend report both read this rather than re-deriving the buckets, so "past due" means one thing in the application.';
 
 
 --
@@ -2116,6 +3003,35 @@ CREATE VIEW public.v_stock_status AS
 
 
 --
+-- Name: v_supplier_balance_drift; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.v_supplier_balance_drift AS
+ SELECT s.id AS supplier_id,
+    s.name,
+    s.balance AS stored_balance,
+    (COALESCE(b.owed, (0)::numeric) - COALESCE(r.credit, (0)::numeric)) AS ledger_balance,
+    (s.balance - (COALESCE(b.owed, (0)::numeric) - COALESCE(r.credit, (0)::numeric))) AS drift
+   FROM ((public.suppliers s
+     LEFT JOIN ( SELECT sb.supplier_id,
+            sum((sb.total - sb.paid)) AS owed
+           FROM public.supplier_bills sb
+          GROUP BY sb.supplier_id) b ON ((b.supplier_id = s.id)))
+     LEFT JOIN ( SELECT pr.supplier_id,
+            sum(pr.amount) AS credit
+           FROM public.purchase_returns pr
+          GROUP BY pr.supplier_id) r ON ((r.supplier_id = s.id)))
+  WHERE (s.balance IS DISTINCT FROM (COALESCE(b.owed, (0)::numeric) - COALESCE(r.credit, (0)::numeric)));
+
+
+--
+-- Name: VIEW v_supplier_balance_drift; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.v_supplier_balance_drift IS 'Rows only when a supplier''s stored payable disagrees with its bills, payments and credit notes. Empty is the only acceptable answer; a row means a write path moved one side and not the other.';
+
+
+--
 -- Name: vat_types; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2135,14 +3051,189 @@ CREATE TABLE public.vat_types (
 -- Name: print_documents_2026_12; Type: TABLE ATTACH; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.print_documents ATTACH PARTITION public.print_documents_2026_12 FOR VALUES FROM ('2026-12-01 00:00:00+03') TO ('2027-01-01 00:00:00+03');
+ALTER TABLE ONLY public.print_documents ATTACH PARTITION public.print_documents_2026_12 FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
 
 
 --
 -- Name: print_documents_2027_01; Type: TABLE ATTACH; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.print_documents ATTACH PARTITION public.print_documents_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00+03') TO ('2027-02-01 00:00:00+03');
+ALTER TABLE ONLY public.print_documents ATTACH PARTITION public.print_documents_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2026_12; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2026_12 FOR VALUES FROM ('2026-12-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_01; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_01 FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2027-02-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_02; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_02 FOR VALUES FROM ('2027-02-01 00:00:00+00') TO ('2027-03-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_03; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_03 FOR VALUES FROM ('2027-03-01 00:00:00+00') TO ('2027-04-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_04; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_04 FOR VALUES FROM ('2027-04-01 00:00:00+00') TO ('2027-05-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_05; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_05 FOR VALUES FROM ('2027-05-01 00:00:00+00') TO ('2027-06-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_06; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_06 FOR VALUES FROM ('2027-06-01 00:00:00+00') TO ('2027-07-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_07; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_07 FOR VALUES FROM ('2027-07-01 00:00:00+00') TO ('2027-08-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_08; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_08 FOR VALUES FROM ('2027-08-01 00:00:00+00') TO ('2027-09-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_09; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_09 FOR VALUES FROM ('2027-09-01 00:00:00+00') TO ('2027-10-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_10; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_10 FOR VALUES FROM ('2027-10-01 00:00:00+00') TO ('2027-11-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_11; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_11 FOR VALUES FROM ('2027-11-01 00:00:00+00') TO ('2027-12-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2027_12; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2027_12 FOR VALUES FROM ('2027-12-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_01; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_01 FOR VALUES FROM ('2028-01-01 00:00:00+00') TO ('2028-02-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_02; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_02 FOR VALUES FROM ('2028-02-01 00:00:00+00') TO ('2028-03-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_03; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_03 FOR VALUES FROM ('2028-03-01 00:00:00+00') TO ('2028-04-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_04; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_04 FOR VALUES FROM ('2028-04-01 00:00:00+00') TO ('2028-05-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_05; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_05 FOR VALUES FROM ('2028-05-01 00:00:00+00') TO ('2028-06-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_06; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_06 FOR VALUES FROM ('2028-06-01 00:00:00+00') TO ('2028-07-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_07; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_07 FOR VALUES FROM ('2028-07-01 00:00:00+00') TO ('2028-08-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_08; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_08 FOR VALUES FROM ('2028-08-01 00:00:00+00') TO ('2028-09-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_09; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_09 FOR VALUES FROM ('2028-09-01 00:00:00+00') TO ('2028-10-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_10; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_10 FOR VALUES FROM ('2028-10-01 00:00:00+00') TO ('2028-11-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_2028_11; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_2028_11 FOR VALUES FROM ('2028-11-01 00:00:00+00') TO ('2028-12-01 00:00:00+00');
+
+
+--
+-- Name: purchase_invoice_lines_default; Type: TABLE ATTACH; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines ATTACH PARTITION public.purchase_invoice_lines_default DEFAULT;
 
 
 --
@@ -2369,6 +3460,14 @@ ALTER TABLE ONLY public.customer_segments
 
 ALTER TABLE ONLY public.customers
     ADD CONSTRAINT customers_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: document_sequences document_sequences_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.document_sequences
+    ADD CONSTRAINT document_sequences_pkey PRIMARY KEY (kind);
 
 
 --
@@ -2644,6 +3743,22 @@ ALTER TABLE ONLY public.pos_terminals
 
 
 --
+-- Name: price_channels price_channels_code_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.price_channels
+    ADD CONSTRAINT price_channels_code_key UNIQUE (code);
+
+
+--
+-- Name: price_channels price_channels_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.price_channels
+    ADD CONSTRAINT price_channels_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: print_documents print_documents_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -2684,11 +3799,27 @@ ALTER TABLE ONLY public.product_batches
 
 
 --
+-- Name: product_channel_prices product_channel_prices_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_channel_prices
+    ADD CONSTRAINT product_channel_prices_pkey PRIMARY KEY (product_id, channel_code, unit_id);
+
+
+--
 -- Name: product_option_templates product_option_templates_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.product_option_templates
     ADD CONSTRAINT product_option_templates_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: product_thresholds product_thresholds_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_thresholds
+    ADD CONSTRAINT product_thresholds_pkey PRIMARY KEY (product_id, unit_id);
 
 
 --
@@ -2753,6 +3884,206 @@ ALTER TABLE ONLY public.promotions
 
 ALTER TABLE ONLY public.purchase_invoice_lines
     ADD CONSTRAINT purchase_invoice_lines_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2026_12 purchase_invoice_lines_2026_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2026_12
+    ADD CONSTRAINT purchase_invoice_lines_2026_12_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_01 purchase_invoice_lines_2027_01_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_01
+    ADD CONSTRAINT purchase_invoice_lines_2027_01_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_02 purchase_invoice_lines_2027_02_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_02
+    ADD CONSTRAINT purchase_invoice_lines_2027_02_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_03 purchase_invoice_lines_2027_03_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_03
+    ADD CONSTRAINT purchase_invoice_lines_2027_03_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_04 purchase_invoice_lines_2027_04_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_04
+    ADD CONSTRAINT purchase_invoice_lines_2027_04_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_05 purchase_invoice_lines_2027_05_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_05
+    ADD CONSTRAINT purchase_invoice_lines_2027_05_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_06 purchase_invoice_lines_2027_06_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_06
+    ADD CONSTRAINT purchase_invoice_lines_2027_06_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_07 purchase_invoice_lines_2027_07_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_07
+    ADD CONSTRAINT purchase_invoice_lines_2027_07_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_08 purchase_invoice_lines_2027_08_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_08
+    ADD CONSTRAINT purchase_invoice_lines_2027_08_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_09 purchase_invoice_lines_2027_09_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_09
+    ADD CONSTRAINT purchase_invoice_lines_2027_09_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_10 purchase_invoice_lines_2027_10_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_10
+    ADD CONSTRAINT purchase_invoice_lines_2027_10_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_11 purchase_invoice_lines_2027_11_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_11
+    ADD CONSTRAINT purchase_invoice_lines_2027_11_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2027_12 purchase_invoice_lines_2027_12_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2027_12
+    ADD CONSTRAINT purchase_invoice_lines_2027_12_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_01 purchase_invoice_lines_2028_01_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_01
+    ADD CONSTRAINT purchase_invoice_lines_2028_01_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_02 purchase_invoice_lines_2028_02_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_02
+    ADD CONSTRAINT purchase_invoice_lines_2028_02_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_03 purchase_invoice_lines_2028_03_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_03
+    ADD CONSTRAINT purchase_invoice_lines_2028_03_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_04 purchase_invoice_lines_2028_04_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_04
+    ADD CONSTRAINT purchase_invoice_lines_2028_04_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_05 purchase_invoice_lines_2028_05_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_05
+    ADD CONSTRAINT purchase_invoice_lines_2028_05_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_06 purchase_invoice_lines_2028_06_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_06
+    ADD CONSTRAINT purchase_invoice_lines_2028_06_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_07 purchase_invoice_lines_2028_07_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_07
+    ADD CONSTRAINT purchase_invoice_lines_2028_07_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_08 purchase_invoice_lines_2028_08_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_08
+    ADD CONSTRAINT purchase_invoice_lines_2028_08_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_09 purchase_invoice_lines_2028_09_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_09
+    ADD CONSTRAINT purchase_invoice_lines_2028_09_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_10 purchase_invoice_lines_2028_10_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_10
+    ADD CONSTRAINT purchase_invoice_lines_2028_10_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_2028_11 purchase_invoice_lines_2028_11_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_2028_11
+    ADD CONSTRAINT purchase_invoice_lines_2028_11_pkey PRIMARY KEY (id, issued_at);
+
+
+--
+-- Name: purchase_invoice_lines_default purchase_invoice_lines_default_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoice_lines_default
+    ADD CONSTRAINT purchase_invoice_lines_default_pkey PRIMARY KEY (id, issued_at);
 
 
 --
@@ -3100,6 +4431,14 @@ ALTER TABLE ONLY public.supplier_bills
 
 
 --
+-- Name: supplier_bills supplier_bills_invoice_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.supplier_bills
+    ADD CONSTRAINT supplier_bills_invoice_id_key UNIQUE (invoice_id);
+
+
+--
 -- Name: supplier_bills supplier_bills_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -3199,6 +4538,13 @@ CREATE INDEX app_sessions_expiry_idx ON public.app_sessions USING btree (expires
 
 
 --
+-- Name: attendance_work_date_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX attendance_work_date_idx ON public.attendance USING btree (work_date DESC, id DESC);
+
+
+--
 -- Name: cash_movements_register_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3210,6 +4556,20 @@ CREATE INDEX cash_movements_register_idx ON public.cash_movements USING btree (r
 --
 
 CREATE INDEX customers_name_idx ON public.customers USING btree (name);
+
+
+--
+-- Name: customers_owing_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX customers_owing_idx ON public.customers USING btree (due DESC, id) WHERE (due > (0)::numeric);
+
+
+--
+-- Name: expenses_spent_on_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX expenses_spent_on_idx ON public.expenses USING btree (spent_on, id);
 
 
 --
@@ -3234,6 +4594,20 @@ CREATE INDEX gift_card_entries_time_idx ON public.gift_card_entries USING btree 
 
 
 --
+-- Name: goods_receipt_lines_receipt_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX goods_receipt_lines_receipt_idx ON public.goods_receipt_lines USING btree (receipt_id);
+
+
+--
+-- Name: goods_receipts_po_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX goods_receipts_po_idx ON public.goods_receipts USING btree (po_id) WHERE (po_id IS NOT NULL);
+
+
+--
 -- Name: idempotency_expiry_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3252,6 +4626,27 @@ CREATE INDEX idempotency_inflight_idx ON public.idempotency_keys USING btree (st
 --
 
 CREATE INDEX journal_entries_posted_on_idx ON public.journal_entries USING btree (posted_on);
+
+
+--
+-- Name: leave_requests_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX leave_requests_created_idx ON public.leave_requests USING btree (created_at DESC, id DESC);
+
+
+--
+-- Name: leave_requests_staff_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX leave_requests_staff_idx ON public.leave_requests USING btree (staff_id, created_at DESC, id DESC);
+
+
+--
+-- Name: leave_requests_state_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX leave_requests_state_idx ON public.leave_requests USING btree (state, created_at DESC);
 
 
 --
@@ -3339,6 +4734,13 @@ CREATE UNIQUE INDEX pos_terminals_prefix_key ON public.pos_terminals USING btree
 
 
 --
+-- Name: price_channels_one_default_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX price_channels_one_default_idx ON public.price_channels USING btree ((1)) WHERE (is_default AND (status = 'active'::text));
+
+
+--
 -- Name: print_documents_page_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3381,10 +4783,24 @@ CREATE UNIQUE INDEX print_documents_2027_01_terminal_id_number_issued_at_idx ON 
 
 
 --
+-- Name: product_channel_prices_channel_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX product_channel_prices_channel_idx ON public.product_channel_prices USING btree (channel_code);
+
+
+--
 -- Name: product_units_barcode_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX product_units_barcode_idx ON public.product_units USING btree (barcode) WHERE (barcode IS NOT NULL);
+
+
+--
+-- Name: products_brand_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX products_brand_idx ON public.products USING btree (brand_id);
 
 
 --
@@ -3395,10 +4811,24 @@ CREATE INDEX products_category_idx ON public.products USING btree (category_id);
 
 
 --
+-- Name: products_created_at_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX products_created_at_id_idx ON public.products USING btree (created_at DESC, id DESC);
+
+
+--
 -- Name: products_name_trgm_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX products_name_trgm_idx ON public.products USING gin (name public.gin_trgm_ops);
+
+
+--
+-- Name: products_sku_trgm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX products_sku_trgm_idx ON public.products USING gin (sku public.gin_trgm_ops);
 
 
 --
@@ -3409,10 +4839,451 @@ CREATE INDEX purchase_history_idx ON ONLY public.purchase_invoice_lines USING bt
 
 
 --
+-- Name: purchase_invoice_lines_invoice_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_invoice_idx ON ONLY public.purchase_invoice_lines USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2026_12_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2026_12_invoice_id_idx ON public.purchase_invoice_lines_2026_12 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2026_1_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2026_1_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_2026_12 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_01_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_01_invoice_id_idx ON public.purchase_invoice_lines_2027_01 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_02_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_02_invoice_id_idx ON public.purchase_invoice_lines_2027_02 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_03_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_03_invoice_id_idx ON public.purchase_invoice_lines_2027_03 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_04_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_04_invoice_id_idx ON public.purchase_invoice_lines_2027_04 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_05_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_05_invoice_id_idx ON public.purchase_invoice_lines_2027_05 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_06_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_06_invoice_id_idx ON public.purchase_invoice_lines_2027_06 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_07_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_07_invoice_id_idx ON public.purchase_invoice_lines_2027_07 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_08_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_08_invoice_id_idx ON public.purchase_invoice_lines_2027_08 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_09_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_09_invoice_id_idx ON public.purchase_invoice_lines_2027_09 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx1 ON public.purchase_invoice_lines_2027_02 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx2; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx2 ON public.purchase_invoice_lines_2027_03 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx3; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx3 ON public.purchase_invoice_lines_2027_04 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx4; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx4 ON public.purchase_invoice_lines_2027_05 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx5 ON public.purchase_invoice_lines_2027_06 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx6; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx6 ON public.purchase_invoice_lines_2027_07 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx7; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx7 ON public.purchase_invoice_lines_2027_08 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx8; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx8 ON public.purchase_invoice_lines_2027_09 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_0_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_2027_01 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_10_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_10_invoice_id_idx ON public.purchase_invoice_lines_2027_10 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_11_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_11_invoice_id_idx ON public.purchase_invoice_lines_2027_11 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_12_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_12_invoice_id_idx ON public.purchase_invoice_lines_2027_12 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx1 ON public.purchase_invoice_lines_2027_11 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx2; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx2 ON public.purchase_invoice_lines_2027_12 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2027_1_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_2027_10 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_01_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_01_invoice_id_idx ON public.purchase_invoice_lines_2028_01 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_02_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_02_invoice_id_idx ON public.purchase_invoice_lines_2028_02 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_03_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_03_invoice_id_idx ON public.purchase_invoice_lines_2028_03 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_04_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_04_invoice_id_idx ON public.purchase_invoice_lines_2028_04 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_05_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_05_invoice_id_idx ON public.purchase_invoice_lines_2028_05 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_06_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_06_invoice_id_idx ON public.purchase_invoice_lines_2028_06 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_07_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_07_invoice_id_idx ON public.purchase_invoice_lines_2028_07 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_08_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_08_invoice_id_idx ON public.purchase_invoice_lines_2028_08 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_09_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_09_invoice_id_idx ON public.purchase_invoice_lines_2028_09 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx1 ON public.purchase_invoice_lines_2028_02 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx2; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx2 ON public.purchase_invoice_lines_2028_03 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx3; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx3 ON public.purchase_invoice_lines_2028_04 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx4; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx4 ON public.purchase_invoice_lines_2028_05 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx5; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx5 ON public.purchase_invoice_lines_2028_06 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx6; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx6 ON public.purchase_invoice_lines_2028_07 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx7; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx7 ON public.purchase_invoice_lines_2028_08 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx8; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx8 ON public.purchase_invoice_lines_2028_09 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_0_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_2028_01 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_10_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_10_invoice_id_idx ON public.purchase_invoice_lines_2028_10 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_11_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_11_invoice_id_idx ON public.purchase_invoice_lines_2028_11 USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_1_product_id_issued_at_supplie_idx1; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_1_product_id_issued_at_supplie_idx1 ON public.purchase_invoice_lines_2028_11 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_2028_1_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_2028_1_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_2028_10 USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_defaul_product_id_issued_at_supplier_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_defaul_product_id_issued_at_supplier_idx ON public.purchase_invoice_lines_default USING btree (product_id, issued_at DESC, supplier_id);
+
+
+--
+-- Name: purchase_invoice_lines_default_invoice_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoice_lines_default_invoice_id_idx ON public.purchase_invoice_lines_default USING btree (invoice_id);
+
+
+--
+-- Name: purchase_invoices_branch_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoices_branch_created_idx ON public.purchase_invoices USING btree (branch_id, created_at DESC, id DESC);
+
+
+--
+-- Name: purchase_invoices_idempotency_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX purchase_invoices_idempotency_key ON public.purchase_invoices USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
+-- Name: purchase_invoices_no_trgm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoices_no_trgm_idx ON public.purchase_invoices USING gin (invoice_no public.gin_trgm_ops);
+
+
+--
+-- Name: purchase_invoices_po_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoices_po_idx ON public.purchase_invoices USING btree (po_id) WHERE (po_id IS NOT NULL);
+
+
+--
+-- Name: purchase_invoices_supplier_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_invoices_supplier_created_idx ON public.purchase_invoices USING btree (supplier_id, created_at DESC, id DESC);
+
+
+--
+-- Name: purchase_order_lines_po_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_order_lines_po_idx ON public.purchase_order_lines USING btree (po_id);
+
+
+--
 -- Name: purchase_order_lines_product_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX purchase_order_lines_product_idx ON public.purchase_order_lines USING btree (product_id);
+
+
+--
+-- Name: purchase_orders_branch_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_orders_branch_created_idx ON public.purchase_orders USING btree (branch_id, created_at DESC, id DESC);
+
+
+--
+-- Name: purchase_orders_branch_ordered_on_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_orders_branch_ordered_on_idx ON public.purchase_orders USING btree (branch_id, ordered_on, id);
+
+
+--
+-- Name: purchase_orders_branch_status_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_orders_branch_status_created_idx ON public.purchase_orders USING btree (branch_id, status, created_at DESC, id DESC);
+
+
+--
+-- Name: purchase_orders_idempotency_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX purchase_orders_idempotency_key ON public.purchase_orders USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
+-- Name: purchase_orders_no_trgm_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_orders_no_trgm_idx ON public.purchase_orders USING gin (order_no public.gin_trgm_ops);
+
+
+--
+-- Name: purchase_orders_supplier_open_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_orders_supplier_open_idx ON public.purchase_orders USING btree (supplier_id, status, created_at DESC);
 
 
 --
@@ -3430,6 +5301,41 @@ CREATE INDEX purchase_return_lines_product_idx ON public.purchase_return_lines U
 
 
 --
+-- Name: purchase_return_lines_return_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_return_lines_return_idx ON public.purchase_return_lines USING btree (return_id);
+
+
+--
+-- Name: purchase_return_lines_unit_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_return_lines_unit_idx ON public.purchase_return_lines USING btree (unit_id) WHERE (unit_id IS NOT NULL);
+
+
+--
+-- Name: purchase_returns_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_returns_created_idx ON public.purchase_returns USING btree (created_at DESC, id DESC);
+
+
+--
+-- Name: purchase_returns_idempotency_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX purchase_returns_idempotency_key ON public.purchase_returns USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
+-- Name: purchase_returns_invoice_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX purchase_returns_invoice_idx ON public.purchase_returns USING btree (invoice_id) WHERE (invoice_id IS NOT NULL);
+
+
+--
 -- Name: purchase_returns_receipt_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3441,6 +5347,13 @@ CREATE INDEX purchase_returns_receipt_idx ON public.purchase_returns USING btree
 --
 
 CREATE INDEX purchase_returns_supplier_idx ON public.purchase_returns USING btree (supplier_id, created_at);
+
+
+--
+-- Name: registers_branch_opened_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX registers_branch_opened_idx ON public.registers USING btree (branch_id, opened_at DESC, id DESC);
 
 
 --
@@ -3521,6 +5434,13 @@ CREATE INDEX sale_return_lines_ret_idx ON public.sale_return_lines USING btree (
 
 
 --
+-- Name: sale_returns_returned_on_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX sale_returns_returned_on_idx ON public.sale_returns USING btree (returned_on, id);
+
+
+--
 -- Name: sale_returns_sale_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3584,6 +5504,20 @@ CREATE UNIQUE INDEX staff_id_branch_key ON public.staff USING btree (id, branch_
 
 
 --
+-- Name: staff_name_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX staff_name_idx ON public.staff USING btree (lower(name), id);
+
+
+--
+-- Name: stock_adjustment_lines_adjustment_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_adjustment_lines_adjustment_idx ON public.stock_adjustment_lines USING btree (adjustment_id);
+
+
+--
 -- Name: stock_adjustments_adjusted_on_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -3591,10 +5525,52 @@ CREATE INDEX stock_adjustments_adjusted_on_idx ON public.stock_adjustments USING
 
 
 --
+-- Name: stock_adjustments_branch_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_adjustments_branch_created_idx ON public.stock_adjustments USING btree (branch_id, created_at DESC, id DESC);
+
+
+--
+-- Name: stock_count_lines_count_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_count_lines_count_idx ON public.stock_count_lines USING btree (count_id);
+
+
+--
+-- Name: stock_count_lines_one_product_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX stock_count_lines_one_product_idx ON public.stock_count_lines USING btree (count_id, product_id);
+
+
+--
+-- Name: stock_counts_branch_started_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_counts_branch_started_idx ON public.stock_counts USING btree (branch_id, started_at DESC, id DESC);
+
+
+--
+-- Name: stock_levels_branch_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_levels_branch_idx ON public.stock_levels USING btree (branch_id, product_id);
+
+
+--
 -- Name: stock_movements_branch_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX stock_movements_branch_idx ON public.stock_movements USING btree (branch_id, occurred_at);
+
+
+--
+-- Name: stock_movements_branch_occurred_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_movements_branch_occurred_id_idx ON public.stock_movements USING btree (branch_id, occurred_at DESC, id DESC);
 
 
 --
@@ -3619,10 +5595,108 @@ CREATE INDEX stock_transfer_lines_transfer_idx ON public.stock_transfer_lines US
 
 
 --
+-- Name: stock_transfers_from_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_transfers_from_created_idx ON public.stock_transfers USING btree (from_branch_id, created_at DESC, id DESC);
+
+
+--
+-- Name: stock_transfers_to_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX stock_transfers_to_created_idx ON public.stock_transfers USING btree (to_branch_id, created_at DESC, id DESC);
+
+
+--
 -- Name: stock_transfers_transferred_on_idx; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX stock_transfers_transferred_on_idx ON public.stock_transfers USING btree (transferred_on);
+
+
+--
+-- Name: supplier_bills_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_created_idx ON public.supplier_bills USING btree (created_at DESC, id DESC);
+
+
+--
+-- Name: supplier_bills_no_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_no_idx ON public.supplier_bills USING btree (bill_no);
+
+
+--
+-- Name: supplier_bills_open_created_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_open_created_idx ON public.supplier_bills USING btree (created_at DESC, id DESC) WHERE (paid < total);
+
+
+--
+-- Name: supplier_bills_overdue_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_overdue_idx ON public.supplier_bills USING btree (due_on) WHERE (paid < total);
+
+
+--
+-- Name: supplier_bills_po_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_po_idx ON public.supplier_bills USING btree (po_id) WHERE (po_id IS NOT NULL);
+
+
+--
+-- Name: supplier_bills_supplier_open_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_bills_supplier_open_idx ON public.supplier_bills USING btree (supplier_id, paid, due_on) WHERE (paid < total);
+
+
+--
+-- Name: supplier_payments_bill_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_payments_bill_idx ON public.supplier_payments USING btree (bill_id, paid_on DESC, id DESC);
+
+
+--
+-- Name: supplier_payments_idempotency_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX supplier_payments_idempotency_key ON public.supplier_payments USING btree (idempotency_key) WHERE (idempotency_key IS NOT NULL);
+
+
+--
+-- Name: supplier_payments_paid_on_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_payments_paid_on_idx ON public.supplier_payments USING btree (paid_on);
+
+
+--
+-- Name: supplier_products_product_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX supplier_products_product_idx ON public.supplier_products USING btree (product_id);
+
+
+--
+-- Name: suppliers_name_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX suppliers_name_idx ON public.suppliers USING btree (name);
+
+
+--
+-- Name: suppliers_name_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX suppliers_name_key ON public.suppliers USING btree (lower(name));
 
 
 --
@@ -3665,6 +5739,531 @@ ALTER INDEX public.print_documents_page_idx ATTACH PARTITION public.print_docume
 --
 
 ALTER INDEX public.print_documents_number_key ATTACH PARTITION public.print_documents_2027_01_terminal_id_number_issued_at_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2026_12_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2026_12_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2026_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2026_12_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2026_1_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2026_1_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_01_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_01_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_01_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_02_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_02_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_02_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_02_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_03_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_03_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_03_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_03_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_04_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_04_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_04_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_04_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_05_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_05_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_05_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_05_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_06_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_06_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_06_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_06_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_07_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_07_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_07_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_07_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_08_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_08_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_08_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_08_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_09_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_09_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_09_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_09_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx1;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx2; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx2;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx3; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx3;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx4; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx4;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx5; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx5;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx6; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx6;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx7; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx7;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx8; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplie_idx8;
+
+
+--
+-- Name: purchase_invoice_lines_2027_0_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_0_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_10_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_10_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_10_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_10_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_11_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_11_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_11_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_11_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_12_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2027_12_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2027_12_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2027_12_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx1;
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx2; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_1_product_id_issued_at_supplie_idx2;
+
+
+--
+-- Name: purchase_invoice_lines_2027_1_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2027_1_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_01_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_01_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_01_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_01_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_02_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_02_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_02_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_02_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_03_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_03_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_03_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_03_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_04_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_04_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_04_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_04_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_05_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_05_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_05_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_05_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_06_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_06_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_06_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_06_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_07_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_07_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_07_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_07_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_08_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_08_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_08_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_08_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_09_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_09_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_09_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_09_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx1;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx2; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx2;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx3; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx3;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx4; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx4;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx5; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx5;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx6; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx6;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx7; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx7;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx8; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplie_idx8;
+
+
+--
+-- Name: purchase_invoice_lines_2028_0_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_0_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_10_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_10_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_10_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_10_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_11_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_2028_11_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_2028_11_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_2028_11_pkey;
+
+
+--
+-- Name: purchase_invoice_lines_2028_1_product_id_issued_at_supplie_idx1; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_1_product_id_issued_at_supplie_idx1;
+
+
+--
+-- Name: purchase_invoice_lines_2028_1_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_2028_1_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_defaul_product_id_issued_at_supplier_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_history_idx ATTACH PARTITION public.purchase_invoice_lines_defaul_product_id_issued_at_supplier_idx;
+
+
+--
+-- Name: purchase_invoice_lines_default_invoice_id_idx; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_invoice_idx ATTACH PARTITION public.purchase_invoice_lines_default_invoice_id_idx;
+
+
+--
+-- Name: purchase_invoice_lines_default_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
+--
+
+ALTER INDEX public.purchase_invoice_lines_pkey ATTACH PARTITION public.purchase_invoice_lines_default_pkey;
 
 
 --
@@ -3750,6 +6349,14 @@ ALTER TABLE ONLY public.app_sessions
 
 ALTER TABLE ONLY public.app_sessions
     ADD CONSTRAINT app_sessions_staff_id_fkey FOREIGN KEY (staff_id) REFERENCES public.staff(id) ON DELETE CASCADE;
+
+
+--
+-- Name: attendance attendance_recorded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.attendance
+    ADD CONSTRAINT attendance_recorded_by_fkey FOREIGN KEY (recorded_by) REFERENCES public.staff(id);
 
 
 --
@@ -4289,6 +6896,46 @@ ALTER TABLE ONLY public.product_batches
 
 
 --
+-- Name: product_channel_prices product_channel_prices_channel_code_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_channel_prices
+    ADD CONSTRAINT product_channel_prices_channel_code_fkey FOREIGN KEY (channel_code) REFERENCES public.price_channels(code);
+
+
+--
+-- Name: product_channel_prices product_channel_prices_product_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_channel_prices
+    ADD CONSTRAINT product_channel_prices_product_id_fkey FOREIGN KEY (product_id) REFERENCES public.products(id) ON DELETE CASCADE;
+
+
+--
+-- Name: product_channel_prices product_channel_prices_unit_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_channel_prices
+    ADD CONSTRAINT product_channel_prices_unit_id_fkey FOREIGN KEY (unit_id) REFERENCES public.units(id) ON DELETE CASCADE;
+
+
+--
+-- Name: product_thresholds product_thresholds_product_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_thresholds
+    ADD CONSTRAINT product_thresholds_product_id_fkey FOREIGN KEY (product_id) REFERENCES public.products(id) ON DELETE CASCADE;
+
+
+--
+-- Name: product_thresholds product_thresholds_unit_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.product_thresholds
+    ADD CONSTRAINT product_thresholds_unit_id_fkey FOREIGN KEY (unit_id) REFERENCES public.units(id) ON DELETE CASCADE;
+
+
+--
 -- Name: product_units product_units_product_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4361,6 +7008,14 @@ ALTER TABLE public.purchase_invoice_lines
 
 
 --
+-- Name: purchase_invoice_lines purchase_invoice_lines_po_line_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.purchase_invoice_lines
+    ADD CONSTRAINT purchase_invoice_lines_po_line_id_fkey FOREIGN KEY (po_line_id) REFERENCES public.purchase_order_lines(id);
+
+
+--
 -- Name: purchase_invoice_lines purchase_invoice_lines_product_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4385,11 +7040,35 @@ ALTER TABLE public.purchase_invoice_lines
 
 
 --
+-- Name: purchase_invoices purchase_invoices_backdated_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoices
+    ADD CONSTRAINT purchase_invoices_backdated_by_fkey FOREIGN KEY (backdated_by) REFERENCES public.staff(id);
+
+
+--
 -- Name: purchase_invoices purchase_invoices_branch_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.purchase_invoices
     ADD CONSTRAINT purchase_invoices_branch_id_fkey FOREIGN KEY (branch_id) REFERENCES public.branches(id);
+
+
+--
+-- Name: purchase_invoices purchase_invoices_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoices
+    ADD CONSTRAINT purchase_invoices_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.staff(id);
+
+
+--
+-- Name: purchase_invoices purchase_invoices_po_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_invoices
+    ADD CONSTRAINT purchase_invoices_po_id_fkey FOREIGN KEY (po_id) REFERENCES public.purchase_orders(id);
 
 
 --
@@ -4441,11 +7120,27 @@ ALTER TABLE ONLY public.purchase_orders
 
 
 --
+-- Name: purchase_orders purchase_orders_cancelled_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_orders
+    ADD CONSTRAINT purchase_orders_cancelled_by_fkey FOREIGN KEY (cancelled_by) REFERENCES public.staff(id);
+
+
+--
 -- Name: purchase_orders purchase_orders_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.purchase_orders
     ADD CONSTRAINT purchase_orders_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.staff(id);
+
+
+--
+-- Name: purchase_orders purchase_orders_sent_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_orders
+    ADD CONSTRAINT purchase_orders_sent_by_fkey FOREIGN KEY (sent_by) REFERENCES public.staff(id);
 
 
 --
@@ -4489,6 +7184,14 @@ ALTER TABLE ONLY public.purchase_return_lines
 
 
 --
+-- Name: purchase_return_lines purchase_return_lines_unit_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_return_lines
+    ADD CONSTRAINT purchase_return_lines_unit_id_fkey FOREIGN KEY (unit_id) REFERENCES public.units(id);
+
+
+--
 -- Name: purchase_returns purchase_returns_account_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4510,6 +7213,14 @@ ALTER TABLE ONLY public.purchase_returns
 
 ALTER TABLE ONLY public.purchase_returns
     ADD CONSTRAINT purchase_returns_goods_receipt_id_fkey FOREIGN KEY (goods_receipt_id) REFERENCES public.goods_receipts(id);
+
+
+--
+-- Name: purchase_returns purchase_returns_invoice_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.purchase_returns
+    ADD CONSTRAINT purchase_returns_invoice_id_fkey FOREIGN KEY (invoice_id) REFERENCES public.purchase_invoices(id);
 
 
 --
@@ -4969,6 +7680,14 @@ ALTER TABLE ONLY public.stock_transfers
 
 
 --
+-- Name: supplier_bills supplier_bills_invoice_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.supplier_bills
+    ADD CONSTRAINT supplier_bills_invoice_id_fkey FOREIGN KEY (invoice_id) REFERENCES public.purchase_invoices(id) ON DELETE RESTRICT;
+
+
+--
 -- Name: supplier_bills supplier_bills_po_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -4982,6 +7701,14 @@ ALTER TABLE ONLY public.supplier_bills
 
 ALTER TABLE ONLY public.supplier_bills
     ADD CONSTRAINT supplier_bills_supplier_id_fkey FOREIGN KEY (supplier_id) REFERENCES public.suppliers(id);
+
+
+--
+-- Name: supplier_payments supplier_payments_backdated_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.supplier_payments
+    ADD CONSTRAINT supplier_payments_backdated_by_fkey FOREIGN KEY (backdated_by) REFERENCES public.staff(id);
 
 
 --
@@ -5020,5 +7747,5 @@ ALTER TABLE ONLY public.supplier_products
 -- PostgreSQL database dump complete
 --
 
-\unrestrict 6h1sYzBnm8VIYTCP0CM1cGsNX8kaTBXGXhGSqipu6Cd8gprDCQr1hTUb2rhwyUW
+\unrestrict Oawx4VJopL77wxr3ZbhuInZS7smOxiws11akmJTpYhUhg38TQFzb8t2BBVzFJzZ
 

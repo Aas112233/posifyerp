@@ -1,0 +1,50 @@
+{
+  "breakpoints": {
+    "640": {
+      "name": "brands",
+      "viewportWidth": 568,
+      "width": 568,
+      "height": 99,
+      "bones": [
+        [
+          0,
+          0,
+          100,
+          99,
+          8
+        ]
+      ]
+    },
+    "1024": {
+      "name": "brands",
+      "viewportWidth": 680,
+      "width": 680,
+      "height": 99,
+      "bones": [
+        [
+          0,
+          0,
+          100,
+          99,
+          8
+        ]
+      ]
+    },
+    "1440": {
+      "name": "brands",
+      "viewportWidth": 1096,
+      "width": 1096,
+      "height": 99,
+      "bones": [
+        [
+          0,
+          0,
+          100,
+          99,
+          8
+        ]
+      ]
+    }
+  },
+  "_hash": "1c6a558a631e2a62e181f1b943de06ef"
+}

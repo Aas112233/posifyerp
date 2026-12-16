@@ -170,6 +170,7 @@ export const navigation: NavGroup[] = [
         icon: Factory,
         items: [
           { key: "productionOrders", title: "Production Orders", href: "/production", icon: Factory },
+          { key: "batches", title: "Batches", href: "/production/batches", icon: Boxes },
           { key: "recipes", title: "Recipes", href: "/production/recipes", icon: CookingPot },
           { key: "rawMaterials", title: "Raw Materials", href: "/production/raw-materials", icon: Boxes },
         ],

@@ -1,70 +1,121 @@
-"use client";
+"use client"
 
-import { CheckIcon, XIcon } from "lucide-react";
-import { toast } from "sonner";
-import { DataTablePage, type Column } from "@/components/shared/data-table-page";
-import { StatusBadge } from "@/components/shared/status-badge";
-import { approvalQueue, type ApprovalItem } from "@/lib/data/hr";
-import { claimsStore, leaveStore } from "@/lib/data/collections";
-import { useCollection } from "@/lib/data/store";
+// The approvals queue.
+//
+// WHAT THIS SCREEN IS
+//   The leave requests that have no decision yet — the shop's to-do list, one screen
+//   away from the register they will end up in. It is the same endpoint as `/hr/leave`
+//   with `state=pending`: a queue is not a second copy of the requests.
+//
+// WHY THERE IS NO OTHER APPROVAL HERE
+//   Attendance corrections are recorded with their reason at the moment they are made,
+//   and an employee is not an approval — a new row on the roster is a decision the
+//   manager makes by adding somebody, and it is made on the register. Only leave has a
+//   request that waits for somebody else to answer it, so only leave is here.
+//
+// WHY THE DECISION IS REFUSED THE SECOND TIME
+//   A request is decided once. Changing an outcome is a new request, so a second
+//   decision on the same row is answered with a refusal naming who decided it and when
+//   — not applied on top of the first.
 
-const columns: Column<ApprovalItem>[] = [
-  { key: "kind", header: "Kind", cell: (r) => <span className="font-medium">{r.kind}</span>, sortValue: (r) => r.kind },
-  { key: "who", header: "From", cell: (r) => r.who, sortValue: (r) => r.who },
+import * as React from "react";
+
+import { LeaveDecisionDialog } from "@/components/forms/hr-forms";
+import { ServerTable, type ServerColumn } from "@/components/shared/server-table";
+import { listLeave, type LeaveRow } from "@/lib/api/hr";
+import type { PageParams } from "@/lib/api/use-server-page";
+import { formatDay } from "@/lib/dates";
+
+const KIND_LABELS: Record<string, string> = {
+  annual: "Annual",
+  sick: "Sick",
+  unpaid: "Unpaid",
+  other: "Other",
+};
+
+const columns: ServerColumn<LeaveRow>[] = [
   {
-    key: "what",
-    header: "What",
-    cell: (r) => (
-      <span className="grid">
-        <span className="max-w-[320px] truncate">{r.what}</span>
-        {r.asked && <span className="max-w-[320px] truncate text-xs text-muted-foreground">{r.asked}</span>}
+    key: "staffName",
+    header: "Employee",
+    cell: (row) => <span className="font-medium">{row.staffName}</span>,
+  },
+  {
+    key: "kind",
+    header: "Type",
+    cell: (row) => KIND_LABELS[row.kind] ?? row.kind,
+  },
+  {
+    key: "range",
+    header: "From → to",
+    cell: (row) => (
+      <span className="tabular-nums">
+        {formatDay(row.startsOn, { short: true })} → {formatDay(row.endsOn, { short: true })}
       </span>
     ),
   },
-  { key: "status", header: "Status", align: "right", cell: (r) => <StatusBadge status={r.status} /> },
+  {
+    key: "days",
+    header: "Days",
+    align: "right",
+    cell: (row) => <span className="tabular-nums">{row.days}</span>,
+  },
+  {
+    key: "reason",
+    header: "Reason",
+    cell: (row) => <span className="text-muted-foreground">{row.reason ?? "—"}</span>,
+  },
 ];
 
 export default function Page() {
-  // Subscribing to both collections is what makes the queue live: a request typed
-  // a moment ago appears, and deciding one takes it out and shows it as decided on
-  // its own screen. Nothing here is a copy of a static list.
-  useCollection(leaveStore);
-  useCollection(claimsStore);
-  const items = approvalQueue();
+  const [deciding, setDeciding] = React.useState<{ request: LeaveRow; decision: "approved" | "declined" } | null>(null);
+  const [reloadKey, setReloadKey] = React.useState(0);
+  const reload = () => setReloadKey((key) => key + 1);
+
+  const fetchPending = React.useCallback(
+    (params: PageParams) =>
+      listLeave({
+        q: params.q,
+        cursor: params.cursor,
+        limit: params.limit,
+        state: "pending",
+      }),
+    [],
+  );
 
   return (
-    <DataTablePage
-      title="Approvals"
-      description={
-        items.length
-          ? `${items.length} request${items.length === 1 ? "" : "s"} waiting for a decision.`
-          : "Nothing is waiting for a decision."
-      }
-      searchPlaceholder="Search approval…"
-      searchKeys={(r) => `${r.kind} ${r.who} ${r.what}`}
-      columns={columns}
-      rows={items}
-      // Built per row, so the menu can differ by request later (a claim will offer
-      // "Reimburse" once it is approved) without the page knowing about it.
-      rowActions={(row) => [
-        {
-          label: "Approve",
-          icon: CheckIcon,
-          onClick: () => {
-            row.decide("approved");
-            toast.success(`${row.kind} approved for ${row.who}`);
+    <>
+      <ServerTable<LeaveRow>
+        title="Approvals"
+        description="Leave requests waiting for a decision. A request is decided once; a change of mind is a new request."
+        searchPlaceholder="Search employee or reason…"
+        columns={columns}
+        fetcher={fetchPending}
+        reloadKey={reloadKey}
+        emptyMessage="Nothing is waiting for a decision."
+        rowActions={(row) => [
+          {
+            label: "Approve",
+            onSelect: () => setDeciding({ request: row, decision: "approved" }),
           },
-        },
-        {
-          label: "Decline",
-          icon: XIcon,
-          destructive: true,
-          onClick: () => {
-            row.decide("declined", "Declined from the approvals queue");
-            toast.success(`${row.kind} declined for ${row.who}`);
+          {
+            label: "Decline",
+            destructive: true,
+            onSelect: () => setDeciding({ request: row, decision: "declined" }),
           },
-        },
-      ]}
-    />
+        ]}
+      />
+      {deciding && (
+        <LeaveDecisionDialog
+          key={deciding.request.id}
+          request={deciding.request}
+          decision={deciding.decision}
+          open
+          onOpenChange={(open) => {
+            if (!open) setDeciding(null);
+          }}
+          onDecided={reload}
+        />
+      )}
+    </>
   );
 }

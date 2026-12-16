@@ -1,6 +1,5 @@
 "use client";
 
-import * as React from "react";
 import { useRouter } from "next/navigation";
 import { useTheme } from "next-themes";
 import {
@@ -26,16 +25,8 @@ export function CommandMenu({ open, setOpen }: { open: boolean; setOpen: (o: boo
   const router = useRouter();
   const { resolvedTheme, setTheme } = useTheme();
 
-  React.useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if ((e.key === "k" || e.key === "K") && (e.metaKey || e.ctrlKey)) {
-        e.preventDefault();
-        setOpen(!open);
-      }
-    }
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, setOpen]);
+  // The ⌘K / Ctrl+K listener lives in `site-header.tsx`, not here: this component is lazy-loaded on
+  // demand, and a shortcut registered by a chunk that has not loaded yet simply never fires.
 
   function go(href: string) {
     setOpen(false);

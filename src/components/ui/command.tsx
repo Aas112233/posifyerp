@@ -60,7 +60,14 @@ function CommandDialog({
         )}
         showCloseButton={showCloseButton}
       >
-        {children}
+        {/*
+          The `Command` wrapper is load-bearing, not decoration: `CommandInput`, `CommandList` and
+          `CommandItem` reach back up to it through cmdk's store context, and without it the very
+          first render of the open palette throws `Cannot read properties of undefined (reading
+          'subscribe')`. That error escapes to the root and unmounts the whole client tree, which is
+          the blank screen a ⌘K press used to produce.
+        */}
+        <Command>{children}</Command>
       </DialogContent>
     </Dialog>
   )

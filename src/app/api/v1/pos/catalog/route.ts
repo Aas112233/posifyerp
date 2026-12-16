@@ -4,9 +4,10 @@ import { tillCatalog } from '@/lib/server/services/till'
 
 // GET /api/v1/pos/catalog — search what the counter can sell, with this branch's stock.
 //
-// `products.view`, not `pos.access`: the catalogue is read by stock screens and price checks
-// too, and naming the data rather than the screen is what keeps one permission from meaning
-// three different things later.
+// `pos.access`, not `products.view`: the Cashier role that rings sales holds the counter grant
+// and deliberately not the back-office product read — a grant that opens `/api/v1/products`
+// would hand every cashier the cost column. This read is the till's own view instead: active,
+// un-archived, this branch's stock, and no cost anywhere in the row.
 //
 // The rate limit is not suspicion of the cashier. This endpoint is called from a search box,
 // and a search box on a laptop with a stuck key is a flood; the limit bounds the blast radius
@@ -14,7 +15,7 @@ import { tillCatalog } from '@/lib/server/services/till'
 export const GET = apiRoute(
   {
     search: tillCatalogSchema,
-    permission: 'products.view',
+    permission: 'pos.access',
     rate: { scope: 'pos-catalog', limit: 240, windowMs: 60_000 },
   },
   async ({ search, principal }) => {

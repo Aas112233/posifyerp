@@ -1,30 +1,29 @@
-"use client";
+import Link from "next/link";
 
-import { DataTablePage, type Column } from "@/components/shared/data-table-page";
-import { StatusBadge } from "@/components/shared/status-badge";
-import { customers } from "@/lib/data/mock";
-import type { Customer } from "@/types";
-import { formatCurrency } from "@/lib/utils";
+import { ModulePending } from "@/components/shared/module-pending";
 
-const buckets = ["Not due yet", "1–30 days late", "31–60 days late", "Over 90 days"];
-
-const columns: Column<Customer>[] = [
-  { key: "name", header: "Customer", cell: (r) => <span className="font-medium">{r.name}</span>, sortValue: (r) => r.name },
-  { key: "phone", header: "Phone", cell: (r) => <span className="font-mono text-xs">{r.phone}</span> },
-  { key: "due", header: "Balance", align: "right", cell: (r) => <span className="font-medium tabular-nums">{formatCurrency(r.due)}</span>, sortValue: (r) => r.due },
-  { key: "bucket", header: "Aging", align: "right", cell: (r) => buckets[(r.visits ?? 0) % buckets.length] },
-  { key: "status", header: "Status", align: "right", cell: (r) => <StatusBadge status={r.due > 0 ? "overdue" : "paid"} /> },
-];
-
+// What customers owe is already computed and aged by the `receivables-aging` report from the credit terms
+// on real sale documents, so the balances are not missing.
+//
+// What this screen would add over the report is the verb: recording a payment against a specific
+// invoice. That needs a write endpoint, not another read — and until it exists the page points at the
+// numbers rather than restating them, because an aging table copied here would disagree with the report
+// the moment one of them chose a different as-of date.
 export default function Page() {
   return (
-    <DataTablePage
-      title="Receivables"
-      description="Customer dues by how late they are."
-      searchPlaceholder="Search customer…"
-      searchKeys={(r) => `${r.name} ${r.phone}`}
-      columns={columns}
-      rows={customers.filter((c) => c.due > 0)}
-    />
+    <div className="flex flex-col gap-3">
+      <ModulePending
+        title="Receivables"
+        description="What customers owe the shop."
+        stage="rebuilding"
+        needs="the balances and their aging already exist behind /reports/receivables-aging. Missing here is the other half: an endpoint to record a payment against a specific credit sale, which is a write the backend does not have yet."
+      />
+      <Link
+        href="/reports/receivables-aging"
+        className="w-fit text-sm font-medium underline underline-offset-4 hover:text-foreground text-muted-foreground"
+      >
+        Open the live receivables aging instead →
+      </Link>
+    </div>
   );
 }

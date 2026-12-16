@@ -61,6 +61,12 @@ const Schema = z.object({
   // place that behaves differently — and note that today's mock screens need no flag,
   // since they never reach the server at all.
   POSIFY_SESSION_ABSOLUTE_HOURS: z.coerce.number().int().min(1).max(24 * 7).default(12),
+  // "Remember me" on the sign-in form. It extends the ABSOLUTE deadline for that
+  // one session — the idle window still applies, so a remembered laptop left
+  // unattended locks like any other. 30 days is the ceiling a shop owner would
+  // recognise; anything longer is a promise this product should not make about a
+  // machine in a stockroom. It is a server value, never a number the client sends.
+  POSIFY_SESSION_REMEMBER_HOURS: z.coerce.number().int().min(1).max(24 * 90).default(24 * 30),
 })
 
 export type ServerEnv = z.infer<typeof Schema>
